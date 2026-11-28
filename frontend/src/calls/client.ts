@@ -1,6 +1,7 @@
 import {
-  CALL_RING_MS, CALL_STUN, CALL_ICE_BATCH_DELAY_MS, CALL_CONNECT_TIMEOUT_MS,
-  CALL_RELAY_CONNECT_TIMEOUT_MS, type CallMode, type CallAction,
+  CALL_RING_MS, CALL_ICE_BATCH_DELAY_MS, CALL_CONNECT_TIMEOUT_MS,
+  CALL_RELAY_CONNECT_TIMEOUT_MS, CALL_ICE_RESTART_DELAY_MS,
+  normalizeCallMode, type CallMode, type CallAction,
 } from '../../../shared/voice-call.ts';
 
 interface CallSession {
@@ -47,6 +48,8 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
   let revision = 0;
   let candidates: RTCIceCandidateInit[] = [];
   let pendingCandidates: RTCIceCandidateInit[] = [];
+  // 每轮 gathering 只在第一条候选上抢发，后续必须合批，否则又退化成一条一请求。
+  let firstCandidateSent = false;
   let candidateTimer: ReturnType<typeof setTimeout>;
   let recoverTimer: ReturnType<typeof setTimeout>;
   let fallbackTimer: ReturnType<typeof setTimeout>;
@@ -105,6 +108,12 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     // 一次 gathering 往往连出十几条候选；逐条 POST 会在信令队列里排成数秒，
     // 合批后通常 1-3 次请求就能发完。
     pendingCandidates.push(candidate);
+    // 本轮第一条候选直接发：中继只有少量候选，等满 15ms 窗口纯属额外延迟。
+    if (!firstCandidateSent) {
+      firstCandidateSent = true;
+      flushCandidates(rev);
+      return;
+    }
     if (pendingCandidates.length >= 8) flushCandidates(rev);
     else {
       clearTimeout(candidateTimer);
@@ -116,6 +125,7 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     clearTimeout(recoverTimer);
     clearTimeout(candidateTimer);
     pendingCandidates = [];
+    firstCandidateSent = false;
     if (peer) { peer.onicecandidate = null; peer.onconnectionstatechange = null; peer.ontrack = null; peer.close(); }
     peer = null;
     candidates = [];
@@ -175,14 +185,15 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
   async function start(room, mode: CallMode) {
     if (call || room.kind !== 'dm' || room.isBlockedByMe) return;
     const epoch = ++generation;
+    const forced = normalizeCallMode(mode);
     call = { callId: crypto.randomUUID(), roomId: Number(room.id), callerId: userId,
-      calleeId: room.otherUser.id, name: room.otherUser.displayName || room.otherUser.username || room.name, mode };
+      calleeId: room.otherUser.id, name: room.otherUser.displayName || room.otherUser.username || room.name, mode: forced };
     phase = 'permission'; change();
     ensureAudio();
     try {
-      if (!await prepareMedia(epoch, mode === 'relay')) return;
+      if (!await prepareMedia(epoch, true)) return;
       phase = 'calling'; change();
-      await action('start', { mode });
+      await action('start', { mode: forced });
       if (epoch === generation) startTimers();
     } catch (error) { if (epoch === generation) await fail(error); }
   }
@@ -192,23 +203,26 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     phase = 'permission'; change();
     ensureAudio();
     try {
-      if (!await prepareMedia(epoch, mode === 'relay' || call.mode === 'relay')) return;
+      if (!await prepareMedia(epoch, true)) return;
+      call.mode = normalizeCallMode(mode);
       phase = 'connecting'; change();
-      await action('accept', { mode });
+      await action('accept', { mode: call.mode });
       if (epoch === generation) startTimers();
     } catch (error) { if (epoch === generation) await fail(error); }
   }
+  // 已固定 TURN，这个方法保留为"手动重连"：同模式 restart 即 ICE restart。
   async function switchMode(mode: CallMode) {
-    if (!call || !['connecting', 'connected'].includes(phase) || call.mode === mode) return;
-    if (mode === 'relay' && !turnAvailable) { onError(new Error('call.turnUnavailable')); return; }
+    if (!call || !['connecting', 'connected'].includes(phase)) return;
+    const forced = normalizeCallMode(mode);
+    if (!turnAvailable) { onError(new Error('call.turnUnavailable')); return; }
     clearTimeout(fallbackTimer);
-    await action('restart', { mode }).catch(fail);
+    await action('restart', { mode: forced }).catch(fail);
   }
   function connectionTimeout() {
     clearTimeout(fallbackTimer);
     fallbackTimer = setTimeout(() => {
-      if (call?.mode === 'auto' && turnAvailable) void switchMode('relay');
-      else void fail(new Error('call.connectionFailed'));
+      // 中继不通时没有 P2P 退路，直接报错让用户重试，比卡在"连接中"更诚实。
+      void fail(new Error('call.connectionFailed'));
     }, call?.mode === 'relay' ? CALL_RELAY_CONNECT_TIMEOUT_MS : CALL_CONNECT_TIMEOUT_MS);
   }
   // disconnected 常是短暂抖动，WebRTC 自己会恢复；给它一个短窗口，
@@ -217,8 +231,7 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     clearTimeout(recoverTimer);
     recoverTimer = setTimeout(() => {
       if (peer !== current || current.connectionState === 'connected') return;
-      if (call?.mode === 'auto' && turnAvailable) void switchMode('relay');
-      else if (call) void action('restart', { mode: call.mode }).catch(() => {});
+      if (call) void action('restart', { mode: normalizeCallMode(call.mode) }).catch(() => {});
     }, delay);
   }
   async function negotiate(event: CallEvent) {
@@ -231,14 +244,19 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     call.calleeClient = event.calleeClient;
     phase = 'connecting'; route = ''; change();
     clearTimeout(ringTimer);
-    let iceServers: RTCIceServer[] = CALL_STUN;
-    if (event.mode === 'relay') {
-      // 服务端在接听同一趟就把 TURN 凭据下发，省掉一次 /ice 往返；老服务端仍走兜底。
-      iceServers = event.iceServers || (await api.callIce(call.roomId, call.callId, clientId)).iceServers;
-      if (epoch !== generation || event.revision !== revision) return;
-    }
+    // 固定 TURN：不保留 STUN/P2P 分支。服务端接听时已随 negotiate 下发凭据，
+    // 只有旧服务端才需要再走一次 /ice 兜底。
+    const iceServers = event.iceServers
+      || (await api.callIce(call.roomId, call.callId, clientId)).iceServers;
+    if (epoch !== generation || event.revision !== revision) return;
     if (epoch !== generation) return;
-    const current = createPeer({ iceServers, iceTransportPolicy: event.mode === 'relay' ? 'relay' : 'all' });
+    const current = createPeer({
+      iceServers,
+      // 只收集中继候选：少了主机/反射候选的探测，候选数量从十几条降到 1-2 条。
+      iceTransportPolicy: 'relay',
+      bundlePolicy: 'max-bundle',
+      rtcpMuxPolicy: 'require',
+    });
     peer = current;
     stream.getTracks().forEach(track => { current.addTrack(track, stream); });
     current.onicecandidate = e => {
@@ -258,11 +276,11 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
         clearTimeout(recoverTimer);
         phase = 'connected';
         if (!connectedAt) connectedAt = Date.now();
-        route = event.mode === 'relay' ? 'TURN' : 'P2P'; change();
+        route = 'TURN'; change();
       } else if (current.connectionState === 'failed') {
         phase = 'connecting'; change(); scheduleRecover(current, 0);
       } else if (current.connectionState === 'disconnected') {
-        phase = 'connecting'; change(); scheduleRecover(current, 2_500);
+        phase = 'connecting'; change(); scheduleRecover(current, CALL_ICE_RESTART_DELAY_MS);
       }
     };
     connectionTimeout();

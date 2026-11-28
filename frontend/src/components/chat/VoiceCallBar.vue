@@ -1,36 +1,236 @@
 <script setup lang="ts">
+import { computed } from 'vue';
 import { Mic, MicOff, Phone, PhoneOff, Volume2 } from '@lucide/vue';
 import { useI18n } from '../../i18n.js';
-defineProps({ state: { type: Object, required: true } });
+const props = defineProps({ state: { type: Object, required: true } });
 defineEmits(['accept', 'hangup', 'mute', 'play']);
 const { t } = useI18n();
+
+const initials = computed(() => String(props.state.call?.name || '')
+  .trim().split(/\s+/).slice(0, 2).map(part => part[0]).join('').toUpperCase().slice(0, 2) || '?');
+
+// 阶段文案集中在这里，避免模板里堆三元表达式；接通后追加计时。
+const statusText = computed(() => {
+  const phase = props.state.phase;
+  if (phase === 'incoming') return t('call.incoming');
+  if (phase === 'permission') return t('call.permission');
+  if (phase === 'calling') return `${t('call.calling')} · ${t('call.waiting')}`;
+  if (phase === 'connecting') return t('call.connecting');
+  if (phase === 'connected') return t('call.connected');
+  return '';
+});
 function duration(seconds: number) {
-  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+  const total = Math.max(0, Number(seconds) || 0);
+  const minutes = Math.floor(total / 60);
+  return `${String(minutes).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`;
 }
 </script>
 
 <template>
-  <section v-if="state.call" class="voice-call-bar" :aria-label="t('call.voice')">
-    <div class="voice-call-bar__identity" role="status" aria-live="polite">
-      <strong :title="state.call.name">{{ state.call.name }}</strong>
-      <span>{{ t(`call.${state.phase}`) }}<template v-if="state.route"> · {{ state.route }} · {{ duration(state.duration) }}</template></span>
+  <section
+    v-if="state.call"
+    class="voice-call-bar"
+    :class="`voice-call-bar--${state.phase}`"
+    :data-phase="state.phase"
+    :aria-label="t('call.voice')"
+  >
+    <div class="voice-call-bar__avatar" aria-hidden="true">
+      <span>{{ initials }}</span>
+      <i class="voice-call-bar__pulse" />
     </div>
-    <button v-if="state.phase === 'incoming'" type="button" class="voice-call-bar__accept" :aria-label="t('call.accept')" :title="t('call.accept')" @click="$emit('accept')"><Phone :size="20" /></button>
-    <button v-if="['connecting', 'connected'].includes(state.phase)" type="button" :aria-label="state.muted ? t('call.unmute') : t('call.mute')" :title="state.muted ? t('call.unmute') : t('call.mute')" :aria-pressed="state.muted" @click="$emit('mute')"><MicOff v-if="state.muted" :size="20" /><Mic v-else :size="20" /></button>
-    <button v-if="state.needsPlay" type="button" :aria-label="t('call.play')" :title="t('call.play')" @click="$emit('play')"><Volume2 :size="20" /></button>
-    <button type="button" class="voice-call-bar__hangup" :aria-label="state.phase === 'incoming' ? t('call.reject') : t('call.hangup')" :title="state.phase === 'incoming' ? t('call.reject') : t('call.hangup')" @click="$emit('hangup')"><PhoneOff :size="20" /></button>
+
+    <div class="voice-call-bar__identity" role="status" aria-live="polite">
+      <strong :title="state.call.name">{{ state.call.name || t('call.voice') }}</strong>
+      <span class="voice-call-bar__status">
+        {{ statusText }}<template v-if="state.phase === 'connected'"> · {{ duration(state.duration) }}</template>
+      </span>
+      <span class="voice-call-bar__meta">
+        <span class="voice-call-bar__pill">{{ t('call.turnOnly') }}</span>
+        <span v-if="state.phase === 'connected' && state.route" class="voice-call-bar__pill voice-call-bar__pill--live">{{ state.route }}</span>
+        <span v-if="state.muted" class="voice-call-bar__pill voice-call-bar__pill--muted">{{ t('call.muted') }}</span>
+      </span>
+    </div>
+
+    <div class="voice-call-bar__actions">
+      <button
+        v-if="state.phase === 'incoming'"
+        type="button"
+        class="voice-call-bar__accept"
+        :aria-label="t('call.accept')"
+        :title="t('call.accept')"
+        @click="$emit('accept')"
+      ><Phone :size="20" /></button>
+      <button
+        v-if="['connecting', 'connected'].includes(state.phase)"
+        type="button"
+        :aria-label="state.muted ? t('call.unmute') : t('call.mute')"
+        :title="state.muted ? t('call.unmute') : t('call.mute')"
+        :aria-pressed="state.muted"
+        :class="{ 'is-active': state.muted }"
+        @click="$emit('mute')"
+      ><MicOff v-if="state.muted" :size="20" /><Mic v-else :size="20" /></button>
+      <button
+        v-if="state.needsPlay"
+        type="button"
+        class="voice-call-bar__play"
+        :aria-label="t('call.play')"
+        :title="t('call.play')"
+        @click="$emit('play')"
+      ><Volume2 :size="20" /></button>
+      <button
+        type="button"
+        class="voice-call-bar__hangup"
+        :aria-label="state.phase === 'incoming' ? t('call.reject') : t('call.hangup')"
+        :title="state.phase === 'incoming' ? t('call.reject') : t('call.hangup')"
+        @click="$emit('hangup')"
+      ><PhoneOff :size="20" /></button>
+    </div>
   </section>
 </template>
 
 <style scoped>
-.voice-call-bar { position: fixed; z-index: 70; top: var(--chat-viewport-offset-top, 0px); left: 0; width: 100%; height: 64px; box-sizing: border-box; display: flex; align-items: center; gap: 8px; padding: 8px 16px; border-bottom: 1px solid var(--chat-line); background: var(--chat-selected); color: var(--chat-ink); }
-.voice-call-bar__identity { flex: 1; min-width: 0; }
-.voice-call-bar__identity strong, .voice-call-bar__identity span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; line-height: 1.5; }
-.voice-call-bar__identity span { font-variant-numeric: tabular-nums; }
-.voice-call-bar button { flex: 0 0 44px; width: 44px; height: 44px; border: 0; border-radius: 6px; display: grid; place-items: center; background: transparent; color: inherit; cursor: pointer; }
-.voice-call-bar button:hover { background: #0001; }
-.voice-call-bar button:focus-visible { outline: 2px solid var(--chat-accent, #227a50); outline-offset: 2px; }
-.voice-call-bar .voice-call-bar__accept { background: #257d4e; color: #fff; }
-.voice-call-bar .voice-call-bar__hangup { background: #bf3434; color: #fff; }
-@media (max-width: 600px) { .voice-call-bar { padding: 8px; } }
+.voice-call-bar {
+  position: fixed;
+  z-index: 70;
+  top: calc(var(--chat-viewport-offset-top, 0px) + 10px);
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(440px, calc(100vw - 24px));
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: var(--chat-space-md, 12px);
+  padding: 10px 12px;
+  border: 1px solid var(--chat-line);
+  border-radius: 16px;
+  background: color-mix(in oklab, var(--chat-paper) 94%, transparent);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+  box-shadow: var(--chat-shadow-panel);
+  color: var(--chat-ink);
+  animation: voice-call-in 160ms ease-out;
+}
+
+.voice-call-bar__avatar {
+  position: relative;
+  flex: 0 0 44px;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: color-mix(in oklab, var(--chat-accent) 16%, var(--chat-paper));
+  color: var(--chat-accent);
+  font-weight: 700;
+  font-size: 15px;
+  letter-spacing: 0.02em;
+}
+
+.voice-call-bar__avatar span { position: relative; z-index: 1; }
+
+.voice-call-bar__pulse {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  border: 2px solid color-mix(in oklab, var(--chat-accent) 50%, transparent);
+  opacity: 0;
+}
+
+.voice-call-bar--calling .voice-call-bar__pulse,
+.voice-call-bar--connecting .voice-call-bar__pulse,
+.voice-call-bar--incoming .voice-call-bar__pulse {
+  animation: voice-call-pulse 1.8s ease-out infinite;
+}
+
+.voice-call-bar--connected .voice-call-bar__avatar {
+  background: color-mix(in oklab, var(--chat-online) 18%, var(--chat-paper));
+  color: var(--chat-online);
+}
+
+.voice-call-bar__identity { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+
+.voice-call-bar__identity strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14px;
+  line-height: 1.35;
+}
+
+.voice-call-bar__status {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--chat-muted);
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.voice-call-bar__meta { display: flex; align-items: center; gap: 4px; margin-top: 2px; flex-wrap: wrap; }
+
+.voice-call-bar__pill {
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  line-height: 16px;
+  color: var(--chat-muted);
+  background: var(--chat-rail);
+}
+
+.voice-call-bar__pill--live { color: var(--chat-online); background: color-mix(in oklab, var(--chat-online) 14%, var(--chat-paper)); }
+.voice-call-bar__pill--muted { color: var(--chat-danger); background: var(--chat-danger-soft); }
+
+.voice-call-bar__actions { display: flex; align-items: center; gap: 6px; }
+
+.voice-call-bar__actions button {
+  flex: 0 0 40px;
+  width: 40px;
+  height: 40px;
+  border: 0;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: var(--chat-rail);
+  color: var(--chat-ink);
+  cursor: pointer;
+  transition: background 120ms ease, transform 120ms ease;
+}
+
+.voice-call-bar__actions button:hover { background: var(--chat-selected); }
+.voice-call-bar__actions button:active { transform: scale(0.94); }
+.voice-call-bar__actions button:focus-visible { outline: 2px solid var(--chat-accent); outline-offset: 2px; }
+.voice-call-bar__actions button.is-active { background: var(--chat-danger-soft); color: var(--chat-danger); }
+.voice-call-bar .voice-call-bar__accept { background: var(--chat-online); color: var(--chat-paper); }
+.voice-call-bar .voice-call-bar__accept:hover { background: color-mix(in oklab, var(--chat-online) 86%, black); }
+.voice-call-bar .voice-call-bar__hangup { background: var(--chat-danger); color: var(--chat-paper); }
+.voice-call-bar .voice-call-bar__hangup:hover { background: color-mix(in oklab, var(--chat-danger) 86%, black); }
+
+@keyframes voice-call-in {
+  from { opacity: 0; transform: translate(-50%, -6px); }
+  to { opacity: 1; transform: translate(-50%, 0); }
+}
+
+@keyframes voice-call-pulse {
+  0% { opacity: 0.8; transform: scale(1); }
+  70% { opacity: 0; transform: scale(1.45); }
+  100% { opacity: 0; transform: scale(1.45); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .voice-call-bar { animation: none; }
+  .voice-call-bar__pulse { animation: none !important; }
+}
+
+@media (max-width: 600px) {
+  .voice-call-bar {
+    width: calc(100vw - 16px);
+    padding: 8px 10px;
+    gap: 8px;
+    border-radius: 14px;
+  }
+  .voice-call-bar__avatar { flex-basis: 40px; width: 40px; height: 40px; font-size: 14px; }
+  .voice-call-bar__actions { gap: 4px; }
+  .voice-call-bar__actions button { flex-basis: 38px; width: 38px; height: 38px; }
+}
 </style>

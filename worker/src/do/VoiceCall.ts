@@ -76,7 +76,10 @@ export class VoiceCall {
         let action: CallAction;
         try { action = await request.json(); } catch { return errorResponse('无效的通话请求', 400); }
         if (!action || typeof action !== 'object') return errorResponse('无效的通话请求', 400);
-        if (['start', 'accept', 'restart'].includes(action.type) && action.mode === 'relay' && !turnConfigured(this.env)) return errorResponse('TURN 尚未配置', 503);
+        // 通话固定走 TURN：没有中继能力就不允许发起/接听，避免先连 P2P 再失败。
+        if (['start', 'accept', 'restart'].includes(action.type) && !turnConfigured(this.env)) {
+          return errorResponse('TURN 尚未配置，无法发起通话', 503);
+        }
         const previous = this.call;
         const next = nextCallState(previous, action, userId, access.peerId, roomId, Date.now());
         if (!next) { await this.end(action.type === 'reject' ? 'rejected' : 'hangup'); return Response.json({ ok: true }); }
@@ -96,7 +99,15 @@ export class VoiceCall {
           await this.state.storage.put('call', next);
           await this.state.storage.setAlarm(next.phase === 'ringing' ? next.createdAt + CALL_RING_MS : Math.min(next.createdAt + CALL_MAX_MS, Date.now() + 35_000));
         }
-        if (action.type === 'start') await this.emit(next, 'call_invite', { users: access.users });
+        if (action.type === 'start') {
+          // 主叫发起的同时就把 TURN 凭据预热到 DO 存储：对方接听时直接命中缓存，
+          // 省掉接听后第一次调用 Cloudflare API 的 0.3~1.5 秒。
+          if (previous === null && turnConfigured(this.env)) {
+            const warm = this.cachedIceServers().catch(() => null);
+            this.state.waitUntil?.(warm);
+          }
+          await this.emit(next, 'call_invite', { users: access.users });
+        }
         else if (action.type === 'accept' || action.type === 'restart') {
           if (next !== previous) {
             // 接听这一趟就把 TURN 凭据带上：客户端拿到 negotiate 后可直接建 peer，
@@ -108,7 +119,7 @@ export class VoiceCall {
                 // 由 /ice 兜底，不能因为 TURN 慢把"接听"本身拖住。
                 iceServers = await Promise.race([
                   this.cachedIceServers(),
-                  new Promise(resolve => setTimeout(() => resolve(null), 1500)),
+                  new Promise(resolve => setTimeout(() => resolve(null), 800)),
                 ]);
               } catch { /* 失败不阻塞，客户端仍可走 /ice 兜底 */ }
             }

@@ -8,7 +8,8 @@ import { generateCallIceServers } from '../worker/src/calls/turn.ts';
 import { callExpired, nextCallState } from '../worker/src/calls/state.ts';
 import { handleCallLease } from '../worker/src/calls/lease.ts';
 import { createVoiceCallClient } from '../frontend/src/calls/client.ts';
-import { CALL_RING_MS, CALL_MAX_MS, CALL_CONNECT_TIMEOUT_MS } from '../shared/voice-call.ts';
+import { CALL_RING_MS, CALL_MAX_MS } from '../shared/voice-call.ts';
+import { createCallTones } from '../frontend/src/calls/tones.ts';
 import { UserInbox } from '../worker/src/do/UserInbox.js';
 import { VoiceCall } from '../worker/src/do/VoiceCall.ts';
 import { createVerifiedPrincipalHeaders } from '../worker/src/verified-identity.js';
@@ -20,8 +21,10 @@ const start = { type: 'start', callId, clientId: callerClient, mode: 'auto' };
 const ringing = () => nextCallState(null, start, 1, 2, 4, 100);
 const accepted = () => nextCallState(ringing(), { type: 'accept', callId, clientId: calleeClient, mode: 'auto' }, 2, 1, 4, 200);
 
-test('call state defaults to P2P and only the callee can accept once', () => {
-  assert.equal(ringing().mode, 'auto');
+test('calls are forced to TURN relay and only the callee can accept once', () => {
+  // 旧客户端仍可能传 auto，服务端必须归一成 relay。
+  assert.equal(ringing().mode, 'relay');
+  assert.equal(accepted().mode, 'relay');
   assert.equal(accepted().calleeClient, calleeClient);
   assert.equal(accepted().revision, 1);
   assert.throws(() => nextCallState(ringing(), { type: 'accept', callId, clientId: callerClient, mode: 'auto' }, 1, 2, 4, 200), /处理/);
@@ -136,21 +139,20 @@ function clientHarness(options = {}) {
 }
 const room = { id: 4, kind: 'dm', name: 'Bob', otherUser: { id: 2 } };
 
-test('browser client starts with STUN only, negotiates audio, switches relay and releases microphone', async () => {
+test('browser client always negotiates TURN relay and releases the microphone on hangup', async () => {
   const h = clientHarness();
   try {
     await h.client.start(room, 'auto');
     const current = h.states.at(-1).call;
+    assert.equal(current.mode, 'relay', '客户端也把 auto 归一成 relay');
     const event = { ...current, type: 'call_negotiate', callerClient, calleeClient, revision: 1, mode: 'auto' };
     await h.client.receive(event);
-    assert.equal(h.peers[0].config.iceTransportPolicy, 'all');
-    assert.equal(h.peers[0].config.iceServers.some(server => String(server.urls).startsWith('turn:')), false);
-    await h.client.switchMode('relay');
-    assert.equal(h.actions.at(-1).type, 'restart');
-    await h.client.receive({ ...event, revision: 2, mode: 'relay' });
-    assert.equal(h.peers[0].closed, true);
-    assert.equal(h.peers[1].config.iceTransportPolicy, 'relay');
-    h.peers[1].connectionState = 'connected'; h.peers[1].onconnectionstatechange();
+    const startAction = h.actions.find(item => item.type === 'start');
+    assert.equal(startAction.mode, 'relay');
+    assert.equal(h.peers[0].config.iceTransportPolicy, 'relay');
+    assert.equal(h.peers[0].config.iceServers.every(server => String(server.urls).startsWith('turn:')), true);
+    assert.equal(h.peers[0].config.bundlePolicy, 'max-bundle');
+    h.peers[0].connectionState = 'connected'; h.peers[0].onconnectionstatechange();
     assert.equal(h.states.at(-1).route, 'TURN');
     h.client.toggleMute(); assert.equal(h.track.enabled, false);
     await h.client.hangup();
@@ -181,31 +183,67 @@ test('incoming calls require acceptance, and another tab accepting dismisses the
   h.client.reset();
 });
 
-test('failed P2P starts one automatic relay renegotiation', async context => {
+test('a failed relay connection triggers ICE restart immediately', async context => {
   context.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
   const h = clientHarness();
   try {
     await h.client.start(room, 'auto');
     await h.client.receive({ ...h.states.at(-1).call, type: 'call_negotiate', callerClient, calleeClient, revision: 1, mode: 'auto' });
-    context.mock.timers.tick(CALL_CONNECT_TIMEOUT_MS);
+    h.peers[0].connectionState = 'failed'; h.peers[0].onconnectionstatechange();
+    context.mock.timers.tick(0);
     await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
     assert.ok(h.actions.some(action => action.type === 'restart' && action.mode === 'relay'));
   } finally { h.client.reset(); }
 });
 
-test('ICE candidates from one gathering round are sent as a single batch', async () => {
+test('ringback loops while calling, then chimes on connecting and connected', async () => {
+  const started = [];
+  class FakeAudioContext {
+    constructor() { this.state = 'suspended'; this.currentTime = 0; this.destination = {}; }
+    resume() { this.state = 'running'; return Promise.resolve(); }
+    close() { this.state = 'closed'; return Promise.resolve(); }
+    createOscillator() {
+      const oscillator = {
+        type: '', frequency: { value: 0 }, connect() {}, stop() {}, disconnect() {},
+        start() { started.push(this.frequency.value); },
+      };
+      return oscillator;
+    }
+    createGain() { return { gain: { setValueAtTime() {}, linearRampToValueAtTime() {} }, connect() {}, disconnect() {} }; }
+  }
+  const original = globalThis.AudioContext;
+  globalThis.AudioContext = FakeAudioContext;
+  try {
+    const tones = createCallTones();
+    assert.equal(tones.unlock(), true);
+    tones.setPhase('calling');
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.ok(started.includes(450), '回铃音使用 450Hz 单音');
+    const beforeConnecting = started.length;
+    tones.setPhase('connecting');
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.ok(started.slice(beforeConnecting).includes(620), '进入连接阶段有一声提示');
+    tones.setPhase('connected');
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.ok(started.includes(660) && started.includes(880), '接通时两音上行提示');
+    tones.close();
+  } finally { globalThis.AudioContext = original; }
+});
+
+test('first ICE candidate is sent immediately, the rest are batched', async () => {
   const h = clientHarness();
   try {
     await h.client.start(room, 'auto');
     await h.client.receive({ ...h.states.at(-1).call, type: 'call_negotiate', callerClient, calleeClient, revision: 1, mode: 'auto' });
     const peer = h.peers[0];
     for (let index = 0; index < 8; index += 1) {
-      peer.onicecandidate({ candidate: { toJSON: () => ({ candidate: `candidate:${index} 1 udp 1 10.0.0.${index} 5000 typ host` }) } });
+      peer.onicecandidate({ candidate: { toJSON: () => ({ candidate: `candidate:${index} 1 udp 1 10.0.0.${index} 5000 typ relay` }) } });
     }
     await new Promise(resolve => setTimeout(resolve, 20));
     const batches = h.actions.filter(action => action.type === 'ice');
-    assert.equal(batches.length, 1, '八条候选只应产生一次信令请求');
-    assert.equal(batches[0].candidates.length, 8);
+    assert.equal(batches.length, 2, '首条立即发，其余合批');
+    assert.equal(batches[0].candidates.length, 1);
+    assert.equal(batches[1].candidates.length, 7);
   } finally { h.client.reset(); }
 });
 
@@ -237,13 +275,18 @@ test('VoiceCall persists across eviction, arbitrates accept, forwards signals an
   const notifications = [];
   const leases = new Map();
   const storage = { get: async key => values.get(key), put: async (key, value) => values.set(key, structuredClone(value)), delete: async keys => { for (const key of Array.isArray(keys) ? keys : [keys]) values.delete(key); }, setAlarm: async () => {}, deleteAlarm: async () => {} };
-  const env = { DB: createD1Adapter(database), USER_INBOX: { idFromName: name => name, get: user => ({ fetch: async (url, options) => {
+  const env = { DB: createD1Adapter(database), EDGECHAT_TURN_KEY_ID: 'kid', EDGECHAT_TURN_API_TOKEN: 'token', USER_INBOX: { idFromName: name => name, get: user => ({ fetch: async (url, options) => {
     const payload = JSON.parse(options.body);
     if (new URL(url).pathname === '/notify') notifications.push({ user, payload });
     else if (new URL(url).pathname === '/call-release') { if (leases.get(user)?.callId === payload.callId) leases.delete(user); }
     else { if (leases.has(user) && leases.get(user).callId !== payload.callId) return Response.json({ ok: false }, { status: 409 }); leases.set(user, payload); }
     return Response.json({ ok: true });
   } }) } };
+  // TURN 凭据生成走 stubbed fetch，避免测试依赖外网。
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async url => String(url).includes('/credentials/generate-ice-servers')
+    ? Response.json({ iceServers: [{ urls: 'turn:turn.cloudflare.com:3478?transport=udp', username: 'u', credential: 'c' }] })
+    : originalFetch(url);
   let object = new VoiceCall({ storage }, env);
   const request = (userId, body) => object.fetch(new Request('https://internal/action?roomId=4', { method: 'POST', headers: createVerifiedPrincipalHeaders({ 'Content-Type': 'application/json' }, { userId }), body: JSON.stringify(body) }));
   assert.equal((await request(1, start)).status, 200);
@@ -258,5 +301,6 @@ test('VoiceCall persists across eviction, arbitrates accept, forwards signals an
   assert.equal(values.has('call'), false);
   assert.equal(leases.size, 0);
   assert.equal(notifications.at(-1).payload.type, 'call_ended');
+  globalThis.fetch = originalFetch;
   database.close();
 });

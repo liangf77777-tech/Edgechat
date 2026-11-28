@@ -7,19 +7,30 @@ export interface CallAction {
   // 候选批量上报：每个候选单独一次 HTTP 往返会把建连拖到数秒，合并后通常只需 1-3 次请求。
   candidates?: CallIceCandidate[];
 }
+// 产品口径：通话固定走 TURN 中继。移动网络、对称 NAT、企业网络下 P2P 直连
+// 失败率高，且要等候选/超时才知道失败，用户体感就是"打不通、接通慢"。
+// 'auto' 只作为旧客户端入参保留，服务端与客户端都会归一到 'relay'。
+export const CALL_FORCED_MODE: CallMode = 'relay';
+
+export function normalizeCallMode(_mode?: unknown): CallMode {
+  return CALL_FORCED_MODE;
+}
+
 export const CALL_RING_MS = 45_000;
 export const CALL_MAX_MS = 3_600_000;
 export const CALL_HEARTBEAT_MS = 75_000;
 // 单批候选上限，避免异常浏览器一次性塞入过量数据。
 export const CALL_ICE_BATCH_MAX = 24;
-// 候选合批窗口：等一小会儿把同一轮 gathering 的候选一起发出去。
-export const CALL_ICE_BATCH_DELAY_MS = 30;
-// 连接判定窗口：失败后尽快降级/重启，而不是让用户对着"连接中"干等十几秒。
-export const CALL_CONNECT_TIMEOUT_MS = 7_000;
-export const CALL_RELAY_CONNECT_TIMEOUT_MS = 14_000;
+// 首个候选立即发出，其余用这个窗口合批：30ms 在真实网络下也会被感知成"慢半拍"。
+export const CALL_ICE_BATCH_DELAY_MS = 15;
+// 连接判定窗口：中继候选数量少，超过这个时间基本可以判定失败，直接重连而不是干等。
+export const CALL_CONNECT_TIMEOUT_MS = 6_000;
+export const CALL_RELAY_CONNECT_TIMEOUT_MS = 9_000;
+// disconnected 后的观察窗口；仍不恢复就立刻 ICE restart。
+export const CALL_ICE_RESTART_DELAY_MS = 1_200;
+// 仅旧客户端兜底用，服务端不再下发 STUN。
 export const CALL_STUN = [
   { urls: 'stun:stun.cloudflare.com:3478' },
-  { urls: 'stun:stun.l.google.com:19302' },
 ];
 
 export function validCallId(value: unknown): value is string {

@@ -199,7 +199,6 @@ const voiceCall = useVoiceCall({ userId: session.value?.userId, error,
   notifyIncoming: call => notifyRoom({ type: 'call_invite', room: { kind: 'dm', id: call.roomId, name: call.name } })
 });
 const callState = voiceCall.state;
-const callMode = voiceCall.mode;
 const { connectUnreadInbox, disconnectUnreadInbox } = useUnreadInbox({
   activeRoom: inboxActiveRoom,
   markConversationRead,
@@ -804,9 +803,6 @@ watch(
           <div class="chat-header__actions">
             <div v-if="activeRoom.kind === 'dm' && !isCapacitorAndroid" class="chat-call-controls">
               <button type="button" class="chat-header__button" :title="t('call.voice')" :aria-label="t('call.voice')" :disabled="Boolean(callState.call) || activeDmBlockedByMe" @click="voiceCall.start(activeRoom)"><Phone :size="19" aria-hidden="true" /></button>
-              <select class="chat-call-mode" :value="callMode" :aria-label="t('call.mode')" :title="t('call.mode')" :disabled="['permission', 'calling'].includes(callState.phase)" @change="voiceCall.changeMode($event.target.value)">
-                <option value="auto">P2P</option><option value="relay">TURN</option>
-              </select>
             </div>
             <div
               class="chat-header__status"
