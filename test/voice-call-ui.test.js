@@ -90,3 +90,43 @@ test('R2 binding stays wired for uploads when the account enables R2', () => {
   const capabilities = read('worker/src/api/v1.js');
   assert.match(capabilities, /idempotentUploads: Boolean\(c\.env\.FILES\)/);
 });
+
+test('remote audio is unlocked on the dial gesture and its failures are visible', () => {
+  const client = read('frontend/src/calls/client.ts');
+  // 远端播放器统一由 remote-audio 管理，本地不再自己 new Audio()。
+  assert.match(client, /createRemoteAudio/);
+  assert.match(client, /remoteAudio\.unlock\(\)/);
+  assert.match(client, /trackInbound/);
+  // 关键顺序：拨号/接听的手势里先把播放许可登记下来，再走采集。
+  const startBlock = client.slice(client.indexOf('async function start(room'), client.indexOf('async function accept(mode'));
+  assert.ok(startBlock.indexOf('remoteAudio.unlock()') < startBlock.indexOf('prepareMedia'), 'start 在采集前解锁远端播放');
+  const acceptBlock = client.slice(client.indexOf('async function accept(mode'), client.indexOf('function localAudioTrack'));
+  assert.ok(acceptBlock.indexOf('remoteAudio.unlock()') < acceptBlock.indexOf('prepareMedia'), 'accept 同样先解锁');
+
+  const audio = read('frontend/src/calls/remote-audio.ts');
+  assert.match(audio, /toneUrl\(\[\], SILENT_MS\)/, '用力静音片段预热，空元素 play() 会被安卓拒绝');
+  assert.match(audio, /BLOCKED_AFTER_FAILURES/);
+  assert.match(audio, /setInterval/, '守护续播，切后台回来能自己接上');
+
+  const bar = read('frontend/src/components/chat/VoiceCallBar.vue');
+  assert.match(bar, /voice-call-bar__unmute/, '被拦截时要给整行横幅，不能只在角落放个图标');
+  assert.match(bar, /call\.tapToHear/);
+  assert.match(bar, /rxIssue/);
+
+  for (const locale of ['zh-CN', 'en-US', 'zh-TW']) {
+    const source = read(`frontend/src/locales/${locale}.js`);
+    for (const key of ['call.tapToHear', 'call.rxWarning', 'call.rxWaiting', 'call.rxSilent']) {
+      assert.ok(source.includes(`'${key}'`), `${locale} 缺少 ${key}`);
+    }
+  }
+});
+
+test('the audio session is declared before the ringback plays', () => {
+  const hook = read('frontend/src/composables/useVoiceCall.ts');
+  assert.match(hook, /enterCallAudioSession/);
+  const startBlock = hook.slice(hook.indexOf('function start(room)'));
+  assert.ok(startBlock.indexOf('enterCallAudioSession()') < startBlock.indexOf('tones.unlock(true)'),
+    '必须先声明边放边录，再播回铃音，否则 iOS 会把会话钉在 playback');
+  const acceptBlock = hook.slice(hook.indexOf('function accept()'));
+  assert.ok(acceptBlock.indexOf('enterCallAudioSession()') < acceptBlock.indexOf('tones.unlock(false)'));
+});

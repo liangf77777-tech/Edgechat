@@ -6,19 +6,35 @@ import { createVoiceCallClient, type CallSnapshot } from '../calls/client.ts';
 import type { CallMode } from '../../../shared/voice-call.ts';
 import { createCallRinger } from '../calls/ringer.ts';
 import { createCallTones } from '../calls/tones.ts';
-import { isCapacitorAndroid, requestNativeMicrophonePermission } from '../capacitor-platform.ts';
+import {
+  enterNativeVoiceCallAudio,
+  exitNativeVoiceCallAudio,
+  isCapacitorAndroid,
+  requestNativeMicrophonePermission,
+} from '../capacitor-platform.ts';
+import { enterCallAudioSession } from '../calls/audio-session.ts';
 
 export function useVoiceCall({ userId, error, notifyIncoming, shouldRing }) {
   // 通话固定 TURN，保留这个 ref 只是为了兼容 changeMode 的签名。
   const preferredMode = ref<CallMode>('relay');
-  const state = shallowRef<CallSnapshot>({ call: null, phase: 'idle', muted: false, route: '', needsPlay: false, duration: 0, micIssue: '' });
+  const state = shallowRef<CallSnapshot>({ call: null, phase: 'idle', muted: false, route: '', needsPlay: false, duration: 0, micIssue: '', rxIssue: '' });
   const mode = computed(() => state.value.call && ['connecting', 'connected'].includes(state.value.phase)
     ? state.value.call.mode : preferredMode.value);
+  // 安卓 App 内的音频路由：通话期间切到通信模式 + 扬声器，挂断后还原。
+  let nativeAudioActive = false;
+  function syncNativeAudio(phase: string) {
+    if (!isCapacitorAndroid) return;
+    const active = ['permission', 'calling', 'connecting', 'connected'].includes(phase);
+    if (active === nativeAudioActive) return;
+    nativeAudioActive = active;
+    void (active ? enterNativeVoiceCallAudio() : exitNativeVoiceCallAudio());
+  }
   const ringer = createCallRinger();
   // 主叫等待音 / 接通提示音；来电铃声仍由 ringer 负责。
   const tones = createCallTones();
   const client = createVoiceCallClient({ api, userId,
     onChange: next => {
+      syncNativeAudio(next.phase);
       if (next.phase === 'incoming' && state.value.phase !== 'incoming') {
         if (shouldRing(next.call)) ringer.start();
         if (document.visibilityState === 'hidden') notifyIncoming(next.call);
@@ -58,6 +74,9 @@ export function useVoiceCall({ userId, error, notifyIncoming, shouldRing }) {
     // 来电铃声的提示音必须先停：iOS 上它们会把音频会话钉在 playback，
     // 随后采集的麦克风就是静音。
     ringer.stop();
+    // 顺序很重要：先声明"边放边录"，再播回铃音。反过来的话 iOS 会把音频会话
+    // 钉在 playback，紧接着采集的麦克风就是静音（对方听不到我）。
+    enterCallAudioSession();
     // 点击本身是用户手势：先把提示音解锁并立刻起回铃音，后续才不会被自动播放策略静音。
     tones.unlock(true);
     if (!isCapacitorAndroid) {
@@ -77,6 +96,7 @@ export function useVoiceCall({ userId, error, notifyIncoming, shouldRing }) {
   }
   function accept() {
     ringer.stop();
+    enterCallAudioSession();
     tones.unlock(false);
     if (!isCapacitorAndroid) {
       void client.accept(preferredMode.value);

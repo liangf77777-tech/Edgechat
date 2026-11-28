@@ -34,6 +34,15 @@ const micHint = computed(() => {
   if (issue === 'recovering') return t('call.micRecovering');
   return '';
 });
+
+// 接收侧异常：对方在说话但本机一个 RTP 都没收到。
+// 这一步必须让用户看见，否则只会被当成"对方没说话"。
+const rxHint = computed(() => {
+  const issue = props.state.rxIssue;
+  if (issue === 'waiting') return t('call.rxWaiting');
+  if (issue === 'silent') return t('call.rxSilent');
+  return '';
+});
 </script>
 
 <template>
@@ -64,8 +73,10 @@ const micHint = computed(() => {
           role="status"
           :title="micHint"
         >{{ t('call.micWarning') }}</span>
+        <span v-if="rxHint" class="voice-call-bar__pill voice-call-bar__pill--warn">{{ t('call.rxWarning') }}</span>
       </span>
       <span v-if="micHint" class="voice-call-bar__hint">{{ micHint }}</span>
+      <span v-if="rxHint" class="voice-call-bar__hint">{{ rxHint }}</span>
     </div>
 
     <div class="voice-call-bar__actions">
@@ -87,14 +98,6 @@ const micHint = computed(() => {
         @click="$emit('mute')"
       ><MicOff v-if="state.muted" :size="20" /><Mic v-else :size="20" /></button>
       <button
-        v-if="state.needsPlay"
-        type="button"
-        class="voice-call-bar__play"
-        :aria-label="t('call.play')"
-        :title="t('call.play')"
-        @click="$emit('play')"
-      ><Volume2 :size="20" /></button>
-      <button
         type="button"
         class="voice-call-bar__hangup"
         :aria-label="state.phase === 'incoming' ? t('call.reject') : t('call.hangup')"
@@ -102,12 +105,21 @@ const micHint = computed(() => {
         @click="$emit('hangup')"
       ><PhoneOff :size="20" /></button>
     </div>
+
+    <!-- 整行横幅：自动播放被拦时，用户一眼能看到并点一下 -->
+    <button
+      v-if="state.needsPlay"
+      type="button"
+      class="voice-call-bar__unmute"
+      @click="$emit('play')"
+    ><Volume2 :size="16" /><span>{{ t('call.tapToHear') }}</span></button>
   </section>
 </template>
 
 <style scoped>
 .voice-call-bar {
   position: fixed;
+  flex-wrap: wrap;
   z-index: 70;
   top: calc(var(--chat-viewport-offset-top, 0px) + 10px);
   left: 50%;
@@ -211,6 +223,34 @@ const micHint = computed(() => {
 
 .voice-call-bar__actions { display: flex; align-items: center; gap: 6px; }
 
+/* 自动播放被策略拦住时的整行操作条，比角落里的图标按钮更容易被看到 */
+.voice-call-bar__unmute {
+  flex: 1 0 100%;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  margin-top: 2px;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in oklab, var(--chat-accent) 36%, var(--chat-line));
+  border-radius: 10px;
+  background: color-mix(in oklab, var(--chat-accent) 12%, var(--chat-paper));
+  color: var(--chat-accent);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  animation: voice-call-nudge 1.6s ease-in-out infinite;
+}
+
+.voice-call-bar__unmute:active { transform: scale(0.99); }
+
+@keyframes voice-call-nudge {
+  0%, 100% { box-shadow: 0 0 0 0 color-mix(in oklab, var(--chat-accent) 0%, transparent); }
+  50% { box-shadow: 0 0 0 3px color-mix(in oklab, var(--chat-accent) 22%, transparent); }
+}
+
 .voice-call-bar__actions button {
   flex: 0 0 40px;
   width: 40px;
@@ -247,7 +287,8 @@ const micHint = computed(() => {
 
 @media (prefers-reduced-motion: reduce) {
   .voice-call-bar { animation: none; }
-  .voice-call-bar__pulse { animation: none !important; }
+  .voice-call-bar__pulse { animation: none; }
+  .voice-call-bar__unmute { animation: none; }
 }
 
 @media (max-width: 600px) {

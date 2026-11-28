@@ -26,6 +26,8 @@ interface EdgeChatNativePlugin {
 	requestMicrophonePermission(): Promise<{
 		state: "granted" | "denied" | "prompt" | "prompt-with-rationale";
 	}>;
+	enterVoiceCallAudio(): Promise<void>;
+	exitVoiceCallAudio(): Promise<void>;
 	openAppSettings(): Promise<void>;
 	pickFile(options: { accept: string }): Promise<NativeFileResult>;
 	checkNotificationPermission(): Promise<{
@@ -57,6 +59,26 @@ export async function requestNativeMicrophonePermission() {
 	if (!isCapacitorAndroid) return;
 	const { state } = await EdgeChatNative.requestMicrophonePermission();
 	if (state !== "granted") throw new Error("native_microphone_permission_denied");
+}
+
+// 安卓 App 内的通话音频路由：不切模式的话部分 ROM 会把声音留在听筒，
+// 表现就是"接通了却听不到对方"。失败时保持系统默认，不影响通话本身。
+export async function enterNativeVoiceCallAudio() {
+	if (!isCapacitorAndroid) return;
+	try {
+		await EdgeChatNative.enterVoiceCallAudio();
+	} catch {
+		// 路由切换失败时交给系统默认行为。
+	}
+}
+
+export async function exitNativeVoiceCallAudio() {
+	if (!isCapacitorAndroid) return;
+	try {
+		await EdgeChatNative.exitVoiceCallAudio();
+	} catch {
+		// 同上。
+	}
 }
 
 export async function openNativeAppSettings() {

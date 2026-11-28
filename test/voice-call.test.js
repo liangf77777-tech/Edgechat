@@ -131,10 +131,13 @@ function clientHarness(options = {}) {
   const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
   const api = { callConfig: async () => ({ turnAvailable: true }), callIce: async () => ({ iceServers: [{ urls: 'turn:relay' }] }), callAction: async (_id, body) => { actions.push(body); } };
   const createPeer = config => {
-    const peer = { config, connectionState: 'new', remoteDescription: null, bytes: 100, senders: [],
+    const peer = { config, connectionState: 'new', remoteDescription: null, bytes: 100, received: 100, senders: [],
       addTrack(track) { this.senders.push({ track, replaced: null, async replaceTrack(next) { this.track = next; this.replaced = next; } }); },
       getSenders() { return this.senders; },
-      getStats: async () => new Map([['out', { type: 'outbound-rtp', kind: 'audio', bytesSent: peer.bytes }]]),
+      getStats: async () => new Map([
+        ['out', { type: 'outbound-rtp', kind: 'audio', bytesSent: peer.bytes }],
+        ['in', { type: 'inbound-rtp', kind: 'audio', bytesReceived: peer.received }],
+      ]),
       close() { this.closed = true; }, createOffer: async () => ({ type: 'offer', sdp: 'v=0' }), createAnswer: async () => ({ type: 'answer', sdp: 'v=0' }), async setLocalDescription(value) { this.localDescription = value; }, async setRemoteDescription(value) { this.remoteDescription = value; }, addIceCandidate: async () => {} };
     peers.push(peer); return peer;
   };
@@ -304,6 +307,36 @@ test('a sender that never emits RTP is repaired as well', async context => {
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(acquired, 2, '检测到 0 发送后重新采集麦克风');
     assert.equal(peer.senders[0].replaced, tracks[1]);
+  } finally { h.client.reset(); }
+});
+
+test('a connected call that receives no RTP renegotiates and warns on the card', async context => {
+  context.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const h = clientHarness();
+  try {
+    await h.client.start(room, 'relay');
+    await h.client.receive({ ...h.states.at(-1).call, type: 'call_negotiate', callerClient, calleeClient, revision: 1, mode: 'relay' });
+    const peer = h.peers[0];
+    peer.connectionState = 'connected';
+    peer.onconnectionstatechange();
+    // 连接状态是 connected，但一个 RTP 都没收到：安卓上最常见的"接通了没声音"。
+    peer.received = 0;
+    for (let index = 0; index < 5; index += 1) {
+      context.mock.timers.tick(2000);
+      await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    assert.equal(h.states.at(-1).rxIssue, 'waiting', '8 秒收不到入站 RTP 时把状态交给通话卡片');
+    assert.ok(h.actions.some(item => item.type === 'restart'), '先重协商一次而不是干等');
+
+    // 重新协商后数据仍然不来，升级成"建议挂断重拨"。
+    peer.received = 0;
+    for (let index = 0; index < 6; index += 1) {
+      context.mock.timers.tick(2000);
+      await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    assert.equal(h.states.at(-1).rxIssue, 'silent');
   } finally { h.client.reset(); }
 });
 

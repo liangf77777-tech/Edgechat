@@ -4,6 +4,7 @@ import {
   normalizeCallMode, type CallMode, type CallAction,
 } from '../../../shared/voice-call.ts';
 import { enterCallAudioSession, exitCallAudioSession, reassertCallAudioSession } from './audio-session.ts';
+import { createRemoteAudio } from './remote-audio.ts';
 
 interface CallSession {
   callId: string; roomId: number; callerId: number; calleeId: number; name: string;
@@ -16,9 +17,11 @@ interface CallEvent extends CallSession {
   signal?: { type: 'offer' | 'answer' | 'ice'; sdp?: string; candidate?: RTCIceCandidateInit; candidates?: RTCIceCandidateInit[] };
 }
 export type CallMicIssue = '' | 'blocked' | 'silent' | 'recovering';
+// 接收侧状态：waiting = 连接上了但对方 RTP 还没到，silent = 多次重协商后仍未收到。
+export type CallRxIssue = '' | 'waiting' | 'silent';
 export interface CallSnapshot {
   call: CallSession | null; phase: string; muted: boolean; route: string;
-  needsPlay: boolean; duration: number; micIssue: CallMicIssue;
+  needsPlay: boolean; duration: number; micIssue: CallMicIssue; rxIssue: CallRxIssue;
 }
 interface CallApi {
   callConfig(roomId: number): Promise<{ turnAvailable: boolean }>;
@@ -57,25 +60,6 @@ function createClientId(): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
-function createDefaultAudio(): HTMLAudioElement | null {
-  if (typeof Audio === 'undefined' || !globalThis.document?.body) return null;
-  const element = new Audio();
-  // 移动浏览器只给已挂载的媒体元素播放远端流；display:none 在部分内核里会被判定为不可见，
-  // 放到屏幕外 1px 更稳，也避免"接通了但听不到对方"。
-  element.style.position = 'fixed';
-  element.style.left = '-9999px';
-  element.style.width = '1px';
-  element.style.height = '1px';
-  element.style.opacity = '0.01';
-  element.style.pointerEvents = 'none';
-  element.autoplay = true;
-  element.setAttribute?.('playsinline', '');
-  element.setAttribute?.('webkit-playsinline', '');
-  element.setAttribute?.('aria-hidden', 'true');
-  globalThis.document.body.appendChild(element);
-  return element;
-}
-
 export function createVoiceCallClient({ api, userId, onChange, onError,
   getMedia = () => navigator.mediaDevices.getUserMedia({
     audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
@@ -83,12 +67,11 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
   }),
   getRelaxedMedia = () => navigator.mediaDevices.getUserMedia({ audio: true, video: false }),
   createPeer = config => new RTCPeerConnection(config),
-  createAudio = createDefaultAudio,
+  createAudio,
   clientId = createClientId() }: CallClientOptions) {
   let call: CallSession | null = null;
   let peer: RTCPeerConnection | null = null;
   let stream: MediaStream | null = null;
-  let audio: HTMLAudioElement | null = null;
   let remoteStream: MediaStream | null = null;
   let generation = 0;
   let revision = 0;
@@ -112,6 +95,10 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
   let route = '';
   let needsPlay = false;
   let micIssue: CallMicIssue = '';
+  let rxIssue: CallRxIssue = '';
+  let inboundSeen = false;
+  let rxSamples = 0;
+  let rxRestarts = 0;
   let lastSentBytes = 0;
   let stallSamples = 0;
   let silentSamples = 0;
@@ -121,9 +108,10 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
   let lastRestartAt = 0;
   let restartCount = 0;
   let heartbeatMisses = 0;
-  let gestureHandler: (() => void) | null = null;
 
-  const change = () => onChange({ call, phase, muted, route, needsPlay, micIssue,
+  // 远端播放器由 remote-audio 统一管理：手势内预热、守护续播、失败上报。
+  const remoteAudio = createRemoteAudio({ createAudio });
+  const change = () => onChange({ call, phase, muted, route, needsPlay, micIssue, rxIssue,
     duration: connectedAt ? Math.floor((Date.now() - connectedAt) / 1000) : 0 });
   const action = (type: string, extra: Partial<CallAction> = {}) => {
     if (!call) return Promise.reject(new Error('call.ended'));
@@ -140,40 +128,6 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
   function setMicIssue(next: CallMicIssue) {
     if (micIssue === next) return;
     micIssue = next; change();
-  }
-  // 音频元素提前建好并挂到文档：放到 ontrack 里才创建会让首帧声音再晚几十毫秒。
-  function ensureAudio() {
-    if (!audio) {
-      try {
-        audio = createAudio();
-        if (audio) {
-          audio.autoplay = true;
-          audio.setAttribute?.('playsinline', '');
-          audio.setAttribute?.('webkit-playsinline', '');
-        }
-      } catch {
-        // 非浏览器环境（测试/SSR）没有 Audio 构造器，静默跳过。
-        audio = null;
-        return null;
-      }
-    }
-    return audio;
-  }
-  // 移动端解锁后仍然可能因为切后台、来电打断而暂停；只要用户碰一下页面就补一次播放。
-  function armGestureResume() {
-    if (gestureHandler || !globalThis.document?.addEventListener) return;
-    gestureHandler = () => {
-      if (!needsPlay) { disarmGestureResume(); return; }
-      void play();
-    };
-    globalThis.document.addEventListener('pointerdown', gestureHandler, { capture: true, passive: true });
-    globalThis.document.addEventListener('keydown', gestureHandler, { capture: true, passive: true });
-  }
-  function disarmGestureResume() {
-    if (!gestureHandler) return;
-    globalThis.document?.removeEventListener?.('pointerdown', gestureHandler, { capture: true });
-    globalThis.document?.removeEventListener?.('keydown', gestureHandler, { capture: true });
-    gestureHandler = null;
   }
   function flushCandidates(rev = revision) {
     clearTimeout(candidateTimer);
@@ -225,11 +179,7 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     // 保留旧声音比瞬间静音更自然；真正的清理放在 reset()。
   }
   function releaseAudio() {
-    disarmGestureResume();
-    if (audio) {
-      try { audio.pause(); audio.srcObject = null; audio.remove?.(); } catch { /* 忽略 */ }
-    }
-    audio = null;
+    remoteAudio.dispose();
     remoteStream = null;
   }
   function reset() {
@@ -250,6 +200,10 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     connectedAt = 0;
     needsPlay = false;
     micIssue = '';
+    rxIssue = '';
+    inboundSeen = false;
+    rxSamples = 0;
+    rxRestarts = 0;
     zeroByteSamples = 0;
     repairCount = 0;
     lastRestartAt = 0;
@@ -340,7 +294,8 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     call = { callId: createClientId(), roomId: Number(room.id), callerId: userId,
       calleeId: room.otherUser.id, name: room.otherUser.displayName || room.otherUser.username || room.name, mode: forced };
     phase = 'permission'; change();
-    ensureAudio();
+    // 必须在点击的同一任务里：给远端播放器登记播放许可，否则安卓会静默拒绝远端流。
+    remoteAudio.unlock();
     try {
       if (!await prepareMedia(epoch, true)) return;
       phase = 'calling'; change();
@@ -352,7 +307,7 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     if (phase !== 'incoming') return;
     const epoch = generation;
     phase = 'permission'; change();
-    ensureAudio();
+    remoteAudio.unlock();
     try {
       if (!await prepareMedia(epoch, true)) return;
       call.mode = normalizeCallMode(mode);
@@ -401,25 +356,49 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
   }
   // 采样本地发送侧的统计：bytesSent 停滞说明 RTP 断了，media-source 电平为 0
   // 说明采集端没声音（设备被占用/音频会话被顶掉）。
+  // 接收侧看门狗：连接上了但 inbound-rtp 一直是 0，说明对方的声音根本没到本机。
+  // 只看 connectionState 是看不出来的（它只代表 ICE/DTLS 通了），这正是
+  // "拨通了、对方在说话、自己一点声音都没有"的典型形态。
+  function trackInbound(received: number) {
+    if (received > 0) {
+      inboundSeen = true;
+      rxSamples = 0;
+      if (rxIssue) { rxIssue = ''; change(); }
+      return;
+    }
+    if (inboundSeen) return;
+    rxSamples += 1;
+    // 2s 采一次：8s 没有任何 RTP 就先重协商，20s 还没到才判定为持续异常。
+    if (rxSamples === 4) {
+      if (rxIssue !== 'waiting') { rxIssue = 'waiting'; change(); }
+      if (rxRestarts < 2) { rxRestarts += 1; requestRestart(); }
+    } else if (rxSamples >= 10 && rxIssue !== 'silent') {
+      rxIssue = 'silent'; change();
+    }
+  }
   async function sampleStats(current: RTCPeerConnection) {
     if (peer !== current || !call || phase !== 'connected') return;
-    if (muted) { stallSamples = 0; silentSamples = 0; zeroByteSamples = 0; return; }
     let report: RTCStatsReport;
     try {
       if (!current.getStats) return;
       report = await current.getStats();
     } catch { return; }
     let bytes = 0;
+    let received = 0;
     let level = 0;
     let hasLevel = false;
     report.forEach(entry => {
-      if (entry.type === 'outbound-rtp' && (entry.kind === 'audio' || entry.mediaType === 'audio')) {
-        bytes += Number(entry.bytesSent || 0);
-      }
-      if (entry.type === 'media-source' && (entry.kind === 'audio' || entry.mediaType === 'audio')) {
-        if (typeof entry.audioLevel === 'number') { level = Math.max(level, entry.audioLevel); hasLevel = true; }
+      const isAudio = entry.kind === 'audio' || entry.mediaType === 'audio';
+      if (entry.type === 'outbound-rtp' && isAudio) bytes += Number(entry.bytesSent || 0);
+      if (entry.type === 'inbound-rtp' && isAudio) received += Number(entry.bytesReceived || 0);
+      if (entry.type === 'media-source' && isAudio && typeof entry.audioLevel === 'number') {
+        level = Math.max(level, entry.audioLevel); hasLevel = true;
       }
     });
+    // 接收与播放状态不依赖本地是否静音，必须在 muted 早退之前处理。
+    trackInbound(received);
+    syncPlayback();
+    if (muted) { stallSamples = 0; silentSamples = 0; zeroByteSamples = 0; return; }
     if (bytes === 0) {
       // 一条 RTP 都没发出去：轨道看似 live，实际已经被系统掐掉。
       zeroByteSamples += 1;
@@ -482,11 +461,17 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
   function attachRemote() {
     // 新建 peer 后 ontrack 一定会再来，但先把已有的远端流挂回去，
     // 避免 restart 窗口里"声音突然断一下"。
-    const element = ensureAudio();
-    if (!element || !remoteStream) return;
+    if (!remoteStream) return;
     const live = remoteStream.getTracks?.().some(track => track.readyState === 'live');
     if (!live) return;
-    if (element.srcObject !== remoteStream) element.srcObject = remoteStream;
+    remoteAudio.attach(remoteStream);
+  }
+  // play() 失败不再当成致命错误：远端声音放不出来时通话本身是好的，
+  // 直接把"点击开启声音"交给 UI，比挂断电话好得多。
+  function syncPlayback() {
+    const status = remoteAudio.status();
+    const blocked = status.blocked;
+    if (blocked !== needsPlay) { needsPlay = blocked; change(); }
   }
   async function negotiate(event: CallEvent) {
     if (event.revision <= revision) return;
@@ -499,6 +484,8 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     phase = 'connecting'; route = ''; change();
     // 新一轮协商等于新连接，允许重新尝试麦克风自愈。
     repairCount = 0;
+    inboundSeen = false;
+    rxSamples = 0;
     clearTimeout(ringTimer);
     // 固定 TURN：不保留 STUN/P2P 分支。服务端接听时已随 negotiate 下发凭据，
     // 只有旧服务端才需要再走一次 /ice 兜底。
@@ -545,18 +532,14 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     current.ontrack = e => {
       if (peer !== current) return;
       remoteStream = e.streams[0] || new MediaStream([e.track]);
-      const element = ensureAudio();
-      if (!element) return;
-      element.srcObject = remoteStream;
+      // 远端流一到就挂上播放器；attach 内部会重试并启动守护续播。
+      remoteAudio.attach(remoteStream);
       // 开始放远端声音后立刻把会话拉回"边放边录"，否则麦克风会被顶成静音。
       reassertCallAudioSession();
-      const started = element.play?.();
-      if (started && typeof started.then === 'function') {
-        started.then(() => { needsPlay = false; disarmGestureResume(); change(); })
-          .catch(() => { needsPlay = true; armGestureResume(); change(); });
-      } else {
-        needsPlay = false; change();
-      }
+      needsPlay = false;
+      change();
+      // 播放被策略拦住时 paused 会一直是 true，稍后再确认一次并提示用户。
+      setTimeout(() => { if (peer === current) syncPlayback(); }, 600);
     };
     current.onconnectionstatechange = () => {
       if (peer !== current) return;
@@ -571,13 +554,8 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
         reassertCallAudioSession();
         change();
         startWatchdog(current);
-        const element = audio;
-        if (element?.paused) {
-          const started = element.play?.();
-          if (started && typeof started.then === 'function') {
-            started.then(() => { needsPlay = false; change(); }).catch(() => { needsPlay = true; armGestureResume(); change(); });
-          }
-        }
+        remoteAudio.ensurePlaying();
+        setTimeout(() => { if (peer === current) syncPlayback(); }, 400);
       } else if (current.connectionState === 'failed') {
         phase = 'connecting'; change(); scheduleRecover(current, 0);
       } else if (current.connectionState === 'disconnected') {
@@ -667,8 +645,8 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
       return;
     }
     if (phase === 'connected' && peer) {
-      const element = audio;
-      if (element?.paused) void play();
+      remoteAudio.ensurePlaying();
+      syncPlayback();
       void sampleStats(peer);
     }
   }
@@ -678,14 +656,13 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     if (!muted) { stallSamples = 0; silentSamples = 0; zeroByteSamples = 0; lastSentBytes = 0; }
     change();
   }
+  // 用户点了"开启声音"：这次 play() 落在手势里，浏览器一定会放行。
+  // 仍然不行就把播放器摊开成可见控件，让用户按系统播放键。
   async function play() {
-    try {
-      await audio?.play();
-      needsPlay = false; disarmGestureResume(); change();
-    } catch {
-      needsPlay = true; armGestureResume(); change();
-      onError(new Error('call.playFailed'));
-    }
+    remoteAudio.ensurePlaying();
+    await new Promise(resolve => setTimeout(resolve, 300));
+    syncPlayback();
+    if (needsPlay) remoteAudio.expose();
   }
   return { start, accept, hangup, switchMode, receive, recover, toggleMute, play, reset };
 }

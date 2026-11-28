@@ -6,7 +6,9 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.ActivityNotFoundException
+import android.content.Context
 import android.content.Intent
+import android.media.AudioManager
 import android.database.Cursor
 import android.net.Uri
 import android.os.Build
@@ -98,6 +100,33 @@ class EdgeChatNativePlugin : Plugin() {
     @PermissionCallback
     private fun microphonePermissionResult(call: PluginCall) {
         call.resolve(JSObject().put("state", getPermissionState(MICROPHONE_PERMISSION_ALIAS).toString()))
+    }
+
+    // 网页层用 <audio> 播放远端流时，安卓 WebView 会把输出留给系统默认路由；
+    // 部分 ROM 因此把语音通话的声音塞进听筒，用户以为"听不到对方"。
+    // 这里显式切到通信模式 + 扬声器，和微信语音通话的行为保持一致。
+    @PluginMethod
+    fun enterVoiceCallAudio(call: PluginCall) {
+        try {
+            val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            audio.mode = AudioManager.MODE_IN_COMMUNICATION
+            audio.isSpeakerphoneOn = true
+            call.resolve()
+        } catch (error: Exception) {
+            call.reject("voice_call_audio_failed", error)
+        }
+    }
+
+    @PluginMethod
+    fun exitVoiceCallAudio(call: PluginCall) {
+        try {
+            val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            audio.isSpeakerphoneOn = false
+            audio.mode = AudioManager.MODE_NORMAL
+            call.resolve()
+        } catch (error: Exception) {
+            call.reject("voice_call_audio_failed", error)
+        }
     }
 
     @PluginMethod
