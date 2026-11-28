@@ -280,6 +280,33 @@ test('a stalled outbound audio track is replaced without renegotiating', async c
   } finally { h.client.reset(); }
 });
 
+test('a sender that never emits RTP is repaired as well', async context => {
+  context.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  let acquired = 0;
+  const tracks = [];
+  const h = clientHarness({ getMedia: async () => {
+    acquired += 1;
+    const track = { kind: 'audio', readyState: 'live', enabled: true, stop() {} };
+    tracks.push(track);
+    return { getTracks: () => [track], getAudioTracks: () => [track] };
+  } });
+  try {
+    await h.client.start(room, 'relay');
+    await h.client.receive({ ...h.states.at(-1).call, type: 'call_negotiate', callerClient, calleeClient, revision: 1, mode: 'relay' });
+    const peer = h.peers[0];
+    peer.connectionState = 'connected';
+    peer.onconnectionstatechange();
+    peer.bytes = 0; // 一条 RTP 都没发出去
+    for (let index = 0; index < 3; index += 1) {
+      context.mock.timers.tick(2000);
+      await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+    }
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(acquired, 2, '检测到 0 发送后重新采集麦克风');
+    assert.equal(peer.senders[0].replaced, tracks[1]);
+  } finally { h.client.reset(); }
+});
+
 test('first ICE candidate is sent immediately, the rest are batched', async () => {
   const h = clientHarness();
   try {

@@ -115,6 +115,8 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
   let lastSentBytes = 0;
   let stallSamples = 0;
   let silentSamples = 0;
+  let zeroByteSamples = 0;
+  let repairCount = 0;
   let repairPromise: Promise<void> | null = null;
   let lastRestartAt = 0;
   let restartCount = 0;
@@ -207,7 +209,7 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
   }
   function stopWatchdog() {
     clearInterval(statsTimer);
-    lastSentBytes = 0; stallSamples = 0; silentSamples = 0;
+    lastSentBytes = 0; stallSamples = 0; silentSamples = 0; zeroByteSamples = 0;
   }
   function closePeer() {
     clearTimeout(fallbackTimer);
@@ -248,6 +250,8 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     connectedAt = 0;
     needsPlay = false;
     micIssue = '';
+    zeroByteSamples = 0;
+    repairCount = 0;
     lastRestartAt = 0;
     restartCount = 0;
     heartbeatMisses = 0;
@@ -366,7 +370,8 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
   // 换一条新采集的轨道挂到现有 sender 上：不重建连接、不重新协商，
   // 用户完全无感，这是"麦克风突然没声"能自愈的关键。
   function repairMic(current: RTCPeerConnection | null = peer) {
-    if (!call || !current || repairPromise) return repairPromise || Promise.resolve();
+    if (!call || !current || repairPromise || repairCount >= 3) return repairPromise || Promise.resolve();
+    repairCount += 1;
     const epoch = generation;
     repairPromise = (async () => {
       setMicIssue('recovering');
@@ -384,7 +389,7 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
         else current.addTrack(track, media);
         stream?.getAudioTracks?.().forEach(old => { if (old !== track) old.stop(); });
         stream = media;
-        stallSamples = 0; silentSamples = 0; lastSentBytes = 0;
+        stallSamples = 0; silentSamples = 0; zeroByteSamples = 0; lastSentBytes = 0;
         setMicIssue('');
       } catch (error) {
         setMicIssue(error?.name === 'NotAllowedError' ? 'blocked' : 'silent');
@@ -398,7 +403,7 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
   // 说明采集端没声音（设备被占用/音频会话被顶掉）。
   async function sampleStats(current: RTCPeerConnection) {
     if (peer !== current || !call || phase !== 'connected') return;
-    if (muted) { stallSamples = 0; silentSamples = 0; return; }
+    if (muted) { stallSamples = 0; silentSamples = 0; zeroByteSamples = 0; return; }
     let report: RTCStatsReport;
     try {
       if (!current.getStats) return;
@@ -415,6 +420,17 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
         if (typeof entry.audioLevel === 'number') { level = Math.max(level, entry.audioLevel); hasLevel = true; }
       }
     });
+    if (bytes === 0) {
+      // 一条 RTP 都没发出去：轨道看似 live，实际已经被系统掐掉。
+      zeroByteSamples += 1;
+      if (zeroByteSamples >= 3) {
+        zeroByteSamples = 0;
+        if (repairCount >= 3) setMicIssue('blocked');
+        else void repairMic(current);
+      }
+      return;
+    }
+    zeroByteSamples = 0;
     if (bytes > 0) {
       if (lastSentBytes > 0 && bytes <= lastSentBytes) stallSamples += 1;
       else stallSamples = 0;
@@ -481,6 +497,8 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     call.callerClient = event.callerClient;
     call.calleeClient = event.calleeClient;
     phase = 'connecting'; route = ''; change();
+    // 新一轮协商等于新连接，允许重新尝试麦克风自愈。
+    repairCount = 0;
     clearTimeout(ringTimer);
     // 固定 TURN：不保留 STUN/P2P 分支。服务端接听时已随 negotiate 下发凭据，
     // 只有旧服务端才需要再走一次 /ice 兜底。
@@ -657,7 +675,7 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
   function toggleMute() {
     muted = !muted;
     stream?.getAudioTracks().forEach(track => { track.enabled = !muted; });
-    if (!muted) { stallSamples = 0; silentSamples = 0; lastSentBytes = 0; }
+    if (!muted) { stallSamples = 0; silentSamples = 0; zeroByteSamples = 0; lastSentBytes = 0; }
     change();
   }
   async function play() {
