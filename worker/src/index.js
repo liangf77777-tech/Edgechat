@@ -16,6 +16,7 @@ import {
 } from './data/registration-invites.js';
 import { getSiteSettings } from './data/site-settings.js';
 import { listActiveUsers } from './data/users.js';
+import { touchUserPresence } from './presence.js';
 import { ApiError } from './errors.js';
 import { adminMiddleware, authMiddleware } from './middleware.js';
 import { registerAdminRoutes } from './api/admin.js';
@@ -190,6 +191,14 @@ app.get('/api/auth/session', async (c) => {
   const session = c.get('session');
   c.header('Set-Cookie', sessionCookie(c.req.raw, session.token));
   return c.json({ session });
+});
+
+// 长连接期间页面不再发 REST 请求，靠这个轻量心跳维持"在线"判定。
+// 只写自己的 last_seen_at，不返回任何成员数据。
+app.post('/api/presence/ping', async (c) => {
+  const session = c.get('session');
+  await touchUserPresence(c.env, session.userId);
+  return c.json({ ok: true });
 });
 
 app.post('/api/auth/logout', async (c) => {

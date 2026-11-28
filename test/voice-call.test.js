@@ -8,7 +8,7 @@ import { generateCallIceServers } from '../worker/src/calls/turn.ts';
 import { callExpired, nextCallState } from '../worker/src/calls/state.ts';
 import { handleCallLease } from '../worker/src/calls/lease.ts';
 import { createVoiceCallClient } from '../frontend/src/calls/client.ts';
-import { CALL_RING_MS, CALL_MAX_MS } from '../shared/voice-call.ts';
+import { CALL_RING_MS, CALL_MAX_MS, CALL_CONNECT_TIMEOUT_MS } from '../shared/voice-call.ts';
 import { UserInbox } from '../worker/src/do/UserInbox.js';
 import { VoiceCall } from '../worker/src/do/VoiceCall.ts';
 import { createVerifiedPrincipalHeaders } from '../worker/src/verified-identity.js';
@@ -46,9 +46,21 @@ test('relay switches advance negotiation revision and stale actions cannot end a
   const next = nextCallState(accepted(), { type: 'restart', callId, clientId: calleeClient, mode: 'relay' }, 2, 1, 4, 200);
   assert.equal(next.mode, 'relay');
   assert.equal(next.revision, 2);
-  assert.equal(nextCallState(next, { type: 'restart', callId, clientId: callerClient, mode: 'relay' }, 1, 2, 4, 200), next);
+  // 同模式 restart 是 ICE restart，必须推进 revision 才能重新协商。
+  const restarted = nextCallState(next, { type: 'restart', callId, clientId: callerClient, mode: 'relay' }, 1, 2, 4, 200);
+  assert.equal(restarted.revision, 3);
+  assert.equal(restarted.mode, 'relay');
   assert.equal(nextCallState(accepted(), { type: 'hangup', callId, clientId: calleeClient }, 2, 1, 4, 200), null);
   assert.throws(() => nextCallState(accepted(), { type: 'hangup', callId: callerClient, clientId: calleeClient }, 2, 1, 4, 200), /结束/);
+});
+
+test('ICE candidates accept a batch and reject oversized or malformed payloads', () => {
+  const batch = { type: 'ice', callId, clientId: callerClient, revision: 1,
+    candidates: [{ candidate: 'candidate:1 1 udp 1 1.2.3.4 5000 typ host' }, { candidate: 'candidate:2 1 udp 1 1.2.3.4 5001 typ host' }] };
+  assert.equal(nextCallState(accepted(), batch, 1, 2, 4, 200).revision, 1);
+  assert.throws(() => nextCallState(accepted(), { ...batch, candidates: [] }, 1, 2, 4, 200), /信令/);
+  assert.throws(() => nextCallState(accepted(), { ...batch, candidates: [{ candidate: '' }] }, 1, 2, 4, 200), /信令/);
+  assert.throws(() => nextCallState(accepted(), { ...batch, candidates: Array.from({ length: 25 }, () => ({ candidate: 'candidate:x' })) }, 1, 2, 4, 200), /信令/);
 });
 
 test('call timeouts cover ringing, missing heartbeats, and maximum duration', () => {
@@ -175,9 +187,25 @@ test('failed P2P starts one automatic relay renegotiation', async context => {
   try {
     await h.client.start(room, 'auto');
     await h.client.receive({ ...h.states.at(-1).call, type: 'call_negotiate', callerClient, calleeClient, revision: 1, mode: 'auto' });
-    context.mock.timers.tick(12_000);
+    context.mock.timers.tick(CALL_CONNECT_TIMEOUT_MS);
     await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
     assert.ok(h.actions.some(action => action.type === 'restart' && action.mode === 'relay'));
+  } finally { h.client.reset(); }
+});
+
+test('ICE candidates from one gathering round are sent as a single batch', async () => {
+  const h = clientHarness();
+  try {
+    await h.client.start(room, 'auto');
+    await h.client.receive({ ...h.states.at(-1).call, type: 'call_negotiate', callerClient, calleeClient, revision: 1, mode: 'auto' });
+    const peer = h.peers[0];
+    for (let index = 0; index < 8; index += 1) {
+      peer.onicecandidate({ candidate: { toJSON: () => ({ candidate: `candidate:${index} 1 udp 1 10.0.0.${index} 5000 typ host` }) } });
+    }
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const batches = h.actions.filter(action => action.type === 'ice');
+    assert.equal(batches.length, 1, '八条候选只应产生一次信令请求');
+    assert.equal(batches[0].candidates.length, 8);
   } finally { h.client.reset(); }
 });
 

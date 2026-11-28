@@ -5,7 +5,7 @@ import api from '../api.js';
 import UserBanDialog from '../components/admin/UserBanDialog.vue';
 import UiButton from '../components/ui/Button.vue';
 import UiSurface from '../components/ui/Surface.vue';
-import { formatDateTime, t } from '../i18n.js';
+import { formatDateTime, formatPreciseDateTime, t } from '../i18n.js';
 import { can } from '../authorization.ts';
 import store from '../store.js';
 import UserGroupAssignment from '../components/admin/UserGroupAssignment.vue';
@@ -150,6 +150,8 @@ onMounted(async () => {
             <thead>
               <tr>
                 <th scope="col">{{ t('users.columns.user') }}</th>
+                <th scope="col">{{ t('users.columns.presence') }}</th>
+                <th scope="col">{{ t('users.columns.lastMessage') }}</th>
                 <th scope="col">{{ t('users.columns.status') }}</th>
                 <th scope="col">{{ t('users.columns.createdAt') }}</th>
                 <th scope="col">{{ t('users.columns.actions') }}</th>
@@ -157,16 +159,27 @@ onMounted(async () => {
             </thead>
             <tbody>
               <tr v-if="loading && !users.length">
-                <td colspan="4" class="muted">{{ t('users.loading') }}</td>
+                <td colspan="6" class="muted">{{ t('users.loading') }}</td>
               </tr>
               <tr v-else-if="!visibleUsers.length">
-                <td colspan="4" class="admin-users-empty muted">{{ query.trim() ? t('users.noMatches') : t('users.empty') }}</td>
+                <td colspan="6" class="admin-users-empty muted">{{ query.trim() ? t('users.noMatches') : t('users.empty') }}</td>
               </tr>
               <tr v-for="user in visibleUsers" :key="user.id">
                 <td class="admin-user-identity">
                   <strong>{{ user.displayName }}</strong>
                   <div class="muted">@{{ user.username }}</div>
                   <div class="muted">{{ t(user.isSuperAdmin ? 'rbac.superAdmin' : user.canAccessAdmin ? 'rbac.subAdmin' : 'rbac.ordinary') }} · {{ user.role?.id === 1 ? t('rbac.ordinary') : user.role?.name }}<span v-if="user.role && !user.role.enabled"> · {{ t('rbac.disabled') }}</span><span v-if="user.managementProtected"> · {{ t('rbac.protected') }}</span></div>
+                </td>
+                <td :data-label="t('users.columns.presence')">
+                  <span class="admin-presence" :class="{ 'admin-presence--online': user.online }">
+                    <i class="admin-presence__dot" aria-hidden="true"></i>{{ t(user.online ? 'users.presence.online' : 'users.presence.offline') }}
+                  </span>
+                  <div class="muted admin-presence__hint">
+                    {{ user.lastSeenAt ? t('users.presence.lastSeen', { time: formatPreciseDateTime(user.lastSeenAt) }) : t('users.presence.never') }}
+                  </div>
+                </td>
+                <td :data-label="t('users.columns.lastMessage')" class="admin-presence__hint">
+                  {{ user.lastMessageAt ? formatPreciseDateTime(user.lastMessageAt) : t('users.messages.never') }}
                 </td>
                 <td :data-label="t('users.columns.status')"><span class="admin-status" :class="{ 'admin-status--disabled': user.isDisabled }">{{ userStatus(user) }}</span></td>
                 <td :data-label="t('users.columns.createdAt')">{{ formatDateTime(user.createdAt) }}</td>

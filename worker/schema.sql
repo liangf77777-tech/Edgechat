@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS users (
   management_protected INTEGER NOT NULL DEFAULT 0 CHECK(management_protected IN (0, 1)),
   authz_version INTEGER NOT NULL DEFAULT 0,
   session_version INTEGER NOT NULL DEFAULT 0,
+  last_seen_at TEXT,
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   deleted_at TEXT
@@ -690,6 +691,10 @@ VALUES ('site_icon_url', '');
 
 CREATE INDEX IF NOT EXISTS idx_messages_channel_created
   ON messages(channel_id, id DESC);
+
+-- 管理端成员列表按最近活跃排序/过滤。
+CREATE INDEX IF NOT EXISTS idx_users_last_seen
+  ON users(last_seen_at);
 
 -- 会话列表按创建时间取最新存活消息，避免每个房间扫描整段历史。
 CREATE INDEX IF NOT EXISTS idx_messages_channel_live_time

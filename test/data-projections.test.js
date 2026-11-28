@@ -148,6 +148,8 @@ test("后台用户与频道成员 projection 保持稳定字段", async () => {
 		isPermanentlyDisabled: true,
 		disabledUntil: null,
 		createdAt: "2026-07-23",
+		// 管理端专属：在线状态与最近发言时间，普通接口不投影。
+		lastSeenAt: null, online: false, lastMessageAt: null,
 		isAdmin: false, isSuperAdmin: false, canAccessAdmin: false, managementProtected: false,
     authzVersion: 0, roleRevision: 0, role: null,
 	});

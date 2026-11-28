@@ -257,6 +257,11 @@ export const D1_MIGRATIONS = [
     artifacts: ["column:messages.recalled_at", "column:messages.recalled_by",
       "table:contact_aliases", "index:idx_contact_aliases_contact"],
   },
+  {
+    id: "2026-11-28-member-presence",
+    file: "worker/migrations/2026-11-28-member-presence.sql",
+    artifacts: ["column:users.last_seen_at", "index:idx_users_last_seen"],
+  },
 ];
 
 // b3f6855 曾发布、0c13e8f 已撤回的迁移：仅识别历史 ledger，不要求新安装创建废弃表，也不删除旧数据。

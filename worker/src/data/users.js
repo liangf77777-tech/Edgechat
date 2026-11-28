@@ -1,5 +1,6 @@
 import { publicFileUrl } from "../utils.js";
 import { activeUserSql, projectUserBan } from "../user-status.js";
+import { presenceFromRow } from "../presence.js";
 import { AUTHORIZATION_COLUMNS, AUTHORIZATION_JOIN, authorizationFromRow } from '../rbac/authorization.ts';
 
 function mapUserSummary(row) {
@@ -27,6 +28,8 @@ function mapAdminUser(row, includePermissions) {
 		...mapUserSummary(row),
 		...projectUserBan(row),
 		createdAt: row.created_at,
+		// 在线状态与最后发言时间只出现在管理端响应里，普通用户接口不投影这些字段。
+		...presenceFromRow(row),
 		...identity,
 		...(includePermissions ? { permissions } : {}),
 	};
@@ -160,13 +163,17 @@ export async function listAdminUsers(db, offset = 0, actor = null) {
 	const { results } = await db
 		.prepare(
 				`SELECT u.id, u.username, u.display_name, u.avatar_key, u.is_disabled, u.disabled_until, u.created_at,
+           u.last_seen_at,
+           (SELECT m.created_at FROM messages m
+             WHERE m.sender_id = u.id AND m.deleted_at IS NULL
+             ORDER BY m.id DESC LIMIT 1) AS last_message_at,
            ${AUTHORIZATION_COLUMNS}
 				 FROM users u ${AUTHORIZATION_JOIN}
 				 WHERE u.deleted_at IS NULL
 				 ORDER BY u.created_at DESC, u.id DESC LIMIT 100 OFFSET ?`,
 		)
 			.bind(offset)
-		.all();
+			.all();
 	return results.map((row) => mapAdminUser(row, actor?.isSuperAdmin));
 }
 

@@ -533,6 +533,19 @@ function unlockSoundOnGesture() {
   void unlockMessageSound();
 }
 
+// 聊天页长时间只有 WS 连接、没有 REST 请求，管理端的"在线"会误判成离线。
+// 页面可见时每分钟报一次心跳；隐藏时不发，让在线状态自然过期。
+let presenceTimer = null;
+function startPresenceHeartbeat() {
+  if (presenceTimer) return;
+  const ping = () => {
+    if (globalThis.document?.visibilityState !== 'visible' || !session.value?.userId) return;
+    void api.presencePing().catch(() => {});
+  };
+  ping();
+  presenceTimer = setInterval(ping, 60_000);
+}
+
 onMounted(() => {
   window.addEventListener('pagehide', voiceCall.hangup);
   startViewportSync();
@@ -545,6 +558,7 @@ onMounted(() => {
   void bootstrap().then(() => {
     nativeRoomNavigationReady = true;
     connectUnreadInbox();
+    startPresenceHeartbeat();
     openNativeRoom();
   });
 });
@@ -561,6 +575,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('pointerdown', unlockSoundOnGesture, true);
   window.removeEventListener('keydown', unlockSoundOnGesture, true);
   window.removeEventListener(NATIVE_ROOM_OPEN_EVENT, openNativeRoom);
+  if (presenceTimer) { clearInterval(presenceTimer); presenceTimer = null; }
   clearInAppNotifications();
   disconnectUnreadInbox();
   disconnectSocket();

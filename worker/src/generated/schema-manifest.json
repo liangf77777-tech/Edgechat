@@ -1,0 +1,655 @@
+{
+  "version": "2.20.2",
+  "schemaHash": "4c9dd1b06107008c27d1f862f49e3dde3d86799d58de4cc5a3d55e2ae47f0f23",
+  "artifacts": [
+    "column:admin_audit_log.action",
+    "column:admin_audit_log.actor_id",
+    "column:admin_audit_log.actor_name",
+    "column:admin_audit_log.created_at",
+    "column:admin_audit_log.id",
+    "column:admin_audit_log.request_id",
+    "column:admin_audit_log.result",
+    "column:admin_audit_log.summary",
+    "column:admin_audit_log.target",
+    "column:admin_write_guard.ok",
+    "column:admin_write_guard.request_id",
+    "column:bridge_instance.instance_id",
+    "column:bridge_instance.origin",
+    "column:bridge_instance.singleton",
+    "column:bridge_outbox.attempts",
+    "column:bridge_outbox.binding_id",
+    "column:bridge_outbox.content",
+    "column:bridge_outbox.created_at",
+    "column:bridge_outbox.event_id",
+    "column:bridge_outbox.expires_at",
+    "column:bridge_outbox.message_id",
+    "column:bridge_outbox.next_at",
+    "column:bridge_outbox.sender_id",
+    "column:bridge_outbox.sender_name",
+    "column:bridge_outbox.target_revision",
+    "column:bridge_receipts.binding_id",
+    "column:bridge_receipts.event_id",
+    "column:bridge_receipts.expires_at",
+    "column:channel_members.channel_id",
+    "column:channel_members.invited_by",
+    "column:channel_members.joined_at",
+    "column:channel_members.role",
+    "column:channel_members.user_id",
+    "column:channel_pins.channel_id",
+    "column:channel_pins.message_id",
+    "column:channel_pins.pinned_at",
+    "column:channel_pins.pinned_by",
+    "column:channels.avatar_key",
+    "column:channels.created_at",
+    "column:channels.created_by",
+    "column:channels.deleted_at",
+    "column:channels.description",
+    "column:channels.dm_key",
+    "column:channels.id",
+    "column:channels.kind",
+    "column:channels.name",
+    "column:contact_aliases.alias",
+    "column:contact_aliases.contact_id",
+    "column:contact_aliases.owner_id",
+    "column:contact_aliases.updated_at",
+    "column:device_sessions.app_version",
+    "column:device_sessions.created_at",
+    "column:device_sessions.device_name",
+    "column:device_sessions.expires_at",
+    "column:device_sessions.id",
+    "column:device_sessions.installation_id",
+    "column:device_sessions.last_used_at",
+    "column:device_sessions.refresh_token_hash",
+    "column:device_sessions.revoked_at",
+    "column:device_sessions.session_version",
+    "column:device_sessions.user_id",
+    "column:instance_bindings.channel_id",
+    "column:instance_bindings.channel_name",
+    "column:instance_bindings.claim_id",
+    "column:instance_bindings.control_attempts",
+    "column:instance_bindings.control_next_at",
+    "column:instance_bindings.control_pending",
+    "column:instance_bindings.created_at",
+    "column:instance_bindings.created_by",
+    "column:instance_bindings.delivered_count",
+    "column:instance_bindings.discarded_count",
+    "column:instance_bindings.expires_at",
+    "column:instance_bindings.id",
+    "column:instance_bindings.invitation_secret",
+    "column:instance_bindings.last_error",
+    "column:instance_bindings.local_paused",
+    "column:instance_bindings.peer_channel_id",
+    "column:instance_bindings.peer_channel_name",
+    "column:instance_bindings.peer_instance_id",
+    "column:instance_bindings.peer_origin",
+    "column:instance_bindings.peer_paused",
+    "column:instance_bindings.peer_revision",
+    "column:instance_bindings.revision",
+    "column:instance_bindings.role",
+    "column:instance_bindings.secret",
+    "column:instance_bindings.status",
+    "column:instance_bindings.updated_at",
+    "column:message_event_compaction.channel_id",
+    "column:message_event_compaction.compacted_through",
+    "column:message_event_compaction.updated_at",
+    "column:message_events.channel_id",
+    "column:message_events.created_at",
+    "column:message_events.event_type",
+    "column:message_events.message_id",
+    "column:message_events.sequence",
+    "column:message_reads.channel_id",
+    "column:message_reads.last_read_message_id",
+    "column:message_reads.updated_at",
+    "column:message_reads.user_id",
+    "column:messages.attachment_duration_ms",
+    "column:messages.attachment_key",
+    "column:messages.attachment_kind",
+    "column:messages.attachment_name",
+    "column:messages.attachment_size",
+    "column:messages.attachment_type",
+    "column:messages.attachment_waveform",
+    "column:messages.bridge_binding_id",
+    "column:messages.bridge_event_id",
+    "column:messages.bridge_sent_at",
+    "column:messages.bridge_target_revision",
+    "column:messages.channel_id",
+    "column:messages.client_message_id",
+    "column:messages.content",
+    "column:messages.created_at",
+    "column:messages.deleted_at",
+    "column:messages.external_sender_avatar_url",
+    "column:messages.external_sender_id",
+    "column:messages.external_sender_name",
+    "column:messages.id",
+    "column:messages.mention_user_ids",
+    "column:messages.recalled_at",
+    "column:messages.recalled_by",
+    "column:messages.reply_to_message_id",
+    "column:messages.reply_to_sender_id",
+    "column:messages.sender_id",
+    "column:messages.sender_kind",
+    "column:messages.source",
+    "column:messages.source_attachment_id",
+    "column:messages.source_attachment_unique_id",
+    "column:messages.source_instance",
+    "column:messages.source_message_id",
+    "column:pending_r2_delete.created_at",
+    "column:pending_r2_delete.last_error",
+    "column:pending_r2_delete.next_retry_at",
+    "column:pending_r2_delete.object_key",
+    "column:pending_r2_delete.retry_count",
+    "column:pending_r2_delete.updated_at",
+    "column:rbac_role_permissions.permission_key",
+    "column:rbac_role_permissions.role_id",
+    "column:rbac_roles.description",
+    "column:rbac_roles.enabled",
+    "column:rbac_roles.id",
+    "column:rbac_roles.key",
+    "column:rbac_roles.name",
+    "column:rbac_roles.revision",
+    "column:rbac_roles.updated_at",
+    "column:rbac_roles.updated_by",
+    "column:rbac_user_roles.assigned_at",
+    "column:rbac_user_roles.assigned_by",
+    "column:rbac_user_roles.role_id",
+    "column:rbac_user_roles.user_id",
+    "column:realtime_tickets.access_token_ciphertext",
+    "column:realtime_tickets.consumed_at",
+    "column:realtime_tickets.device_session_id",
+    "column:realtime_tickets.expires_at",
+    "column:realtime_tickets.room_id",
+    "column:realtime_tickets.room_kind",
+    "column:realtime_tickets.scope",
+    "column:realtime_tickets.token_hash",
+    "column:realtime_tickets.user_id",
+    "column:registration_invite_uses.id",
+    "column:registration_invite_uses.invite_id",
+    "column:registration_invite_uses.used_at",
+    "column:registration_invite_uses.user_id",
+    "column:registration_invites.consumed_at",
+    "column:registration_invites.consumed_by_user_id",
+    "column:registration_invites.created_at",
+    "column:registration_invites.created_by",
+    "column:registration_invites.deleted_at",
+    "column:registration_invites.id",
+    "column:registration_invites.max_uses",
+    "column:registration_invites.note",
+    "column:registration_invites.token",
+    "column:registration_invites.used_count",
+    "column:site_settings.setting_key",
+    "column:site_settings.setting_value",
+    "column:site_settings.updated_at",
+    "column:telegram_bridge_config.bot_token_ciphertext",
+    "column:telegram_bridge_config.bot_username",
+    "column:telegram_bridge_config.id",
+    "column:telegram_bridge_config.updated_at",
+    "column:telegram_bridge_config.updated_by",
+    "column:telegram_bridge_config.webhook_secret_ciphertext",
+    "column:telegram_bridge_config.webhook_url",
+    "column:telegram_dm_prompts.channel_id",
+    "column:telegram_dm_prompts.expires_at",
+    "column:telegram_dm_prompts.prompt_message_id",
+    "column:telegram_dm_prompts.request_message_id",
+    "column:telegram_dm_prompts.telegram_chat_id",
+    "column:telegram_dm_prompts.user_id",
+    "column:telegram_mappings.channel_id",
+    "column:telegram_mappings.created_at",
+    "column:telegram_mappings.created_by",
+    "column:telegram_mappings.enabled",
+    "column:telegram_mappings.id",
+    "column:telegram_mappings.telegram_chat_id",
+    "column:telegram_mappings.telegram_chat_title",
+    "column:telegram_mappings.updated_at",
+    "column:telegram_notification_gate.id",
+    "column:telegram_notification_gate.next_send_at",
+    "column:telegram_notification_outbox.attempts",
+    "column:telegram_notification_outbox.channel_id",
+    "column:telegram_notification_outbox.created_at",
+    "column:telegram_notification_outbox.id",
+    "column:telegram_notification_outbox.kind",
+    "column:telegram_notification_outbox.message_id",
+    "column:telegram_notification_outbox.next_attempt_at",
+    "column:telegram_notification_outbox.room_name",
+    "column:telegram_notification_outbox.sender_id",
+    "column:telegram_notification_outbox.status",
+    "column:telegram_notification_outbox.updated_at",
+    "column:telegram_notification_outbox.user_id",
+    "column:telegram_notification_users.dm_enabled",
+    "column:telegram_notification_users.mention_enabled",
+    "column:telegram_notification_users.next_notification_at",
+    "column:telegram_notification_users.pending_expires_at",
+    "column:telegram_notification_users.pending_token_hash",
+    "column:telegram_notification_users.telegram_chat_id",
+    "column:telegram_notification_users.telegram_name",
+    "column:telegram_notification_users.updated_at",
+    "column:telegram_notification_users.user_id",
+    "column:uploaded_files.client_upload_id",
+    "column:uploaded_files.content_type",
+    "column:uploaded_files.created_at",
+    "column:uploaded_files.filename",
+    "column:uploaded_files.object_key",
+    "column:uploaded_files.owner_user_id",
+    "column:uploaded_files.size",
+    "column:user_blocks.blocked_id",
+    "column:user_blocks.blocker_id",
+    "column:user_blocks.created_at",
+    "column:user_login_info.id",
+    "column:user_login_info.ip",
+    "column:user_login_info.login_at",
+    "column:user_login_info.login_probe_id",
+    "column:user_login_info.user_agent",
+    "column:user_login_info.user_id",
+    "column:user_login_info.webrtc_checked_at",
+    "column:user_login_info.webrtc_ips",
+    "column:user_login_info.webrtc_status",
+    "column:users.authz_version",
+    "column:users.avatar_key",
+    "column:users.bio",
+    "column:users.created_at",
+    "column:users.deleted_at",
+    "column:users.disabled_until",
+    "column:users.display_name",
+    "column:users.id",
+    "column:users.is_admin",
+    "column:users.is_disabled",
+    "column:users.is_super_admin",
+    "column:users.last_seen_at",
+    "column:users.management_protected",
+    "column:users.password_hash",
+    "column:users.password_salt",
+    "column:users.registration_invite_id",
+    "column:users.session_version",
+    "column:users.updated_at",
+    "column:users.username",
+    "index:idx_admin_audit_time",
+    "index:idx_bridge_outbox_due",
+    "index:idx_bridge_receipts_expiry",
+    "index:idx_channels_kind",
+    "index:idx_contact_aliases_contact",
+    "index:idx_device_sessions_refresh_token",
+    "index:idx_device_sessions_user_active",
+    "index:idx_device_sessions_user_installation_active",
+    "index:idx_gc_channel_avatar",
+    "index:idx_gc_message_attachment",
+    "index:idx_gc_uploaded_created",
+    "index:idx_gc_user_avatar",
+    "index:idx_instance_bindings_channel",
+    "index:idx_instance_bindings_control",
+    "index:idx_message_events_channel_sequence",
+    "index:idx_message_reads_user",
+    "index:idx_messages_channel_client_message",
+    "index:idx_messages_channel_created",
+    "index:idx_messages_channel_live_time",
+    "index:idx_messages_external_source",
+    "index:idx_messages_reply_attention",
+    "index:idx_messages_sender_created",
+    "index:idx_pending_r2_delete_next_retry",
+    "index:idx_rbac_members",
+    "index:idx_realtime_tickets_expiry",
+    "index:idx_registration_invite_uses_invite",
+    "index:idx_registration_invites_active",
+    "index:idx_registration_invites_usage",
+    "index:idx_telegram_mappings_channel",
+    "index:idx_telegram_notification_created",
+    "index:idx_telegram_notification_due",
+    "index:idx_telegram_notification_message",
+    "index:idx_telegram_notification_recipient",
+    "index:idx_telegram_notification_sender",
+    "index:idx_uploaded_files_client_upload",
+    "index:idx_uploaded_files_owner",
+    "index:idx_user_blocks_blocked",
+    "index:idx_user_login_info_recent",
+    "index:idx_users_last_seen",
+    "index:idx_users_username",
+    "table:admin_audit_log",
+    "table:admin_write_guard",
+    "table:bridge_instance",
+    "table:bridge_outbox",
+    "table:bridge_receipts",
+    "table:channel_members",
+    "table:channel_pins",
+    "table:channels",
+    "table:contact_aliases",
+    "table:device_sessions",
+    "table:instance_bindings",
+    "table:message_event_compaction",
+    "table:message_events",
+    "table:message_reads",
+    "table:messages",
+    "table:pending_r2_delete",
+    "table:rbac_role_permissions",
+    "table:rbac_roles",
+    "table:rbac_user_roles",
+    "table:realtime_tickets",
+    "table:registration_invite_uses",
+    "table:registration_invites",
+    "table:site_settings",
+    "table:telegram_bridge_config",
+    "table:telegram_dm_prompts",
+    "table:telegram_mappings",
+    "table:telegram_notification_gate",
+    "table:telegram_notification_outbox",
+    "table:telegram_notification_users",
+    "table:uploaded_files",
+    "table:user_blocks",
+    "table:user_login_info",
+    "table:users",
+    "trigger:add_new_user_to_general",
+    "trigger:assign_new_user_rbac",
+    "trigger:cancel_instance_bridge_deleted_message",
+    "trigger:cancel_instance_bridge_generation",
+    "trigger:clear_pin_after_message_soft_delete",
+    "trigger:clear_telegram_prompt_after_rebind",
+    "trigger:consume_registration_invite_use",
+    "trigger:count_instance_bridge_deleted_message",
+    "trigger:enqueue_instance_bridge_message",
+    "trigger:limit_admin_audit",
+    "trigger:limit_user_login_info",
+    "trigger:prevent_general_member_removal",
+    "trigger:prevent_pending_channel_avatar_insert",
+    "trigger:prevent_pending_channel_avatar_update",
+    "trigger:prevent_pending_message_attachment_insert",
+    "trigger:prevent_pending_message_attachment_update",
+    "trigger:prevent_pending_site_icon_insert",
+    "trigger:prevent_pending_site_icon_update",
+    "trigger:prevent_pending_user_avatar_insert",
+    "trigger:prevent_pending_user_avatar_update",
+    "trigger:protect_default_rbac_delete",
+    "trigger:protect_default_rbac_permissions",
+    "trigger:protect_default_rbac_update",
+    "trigger:protect_general_channel",
+    "trigger:protect_last_super_delete",
+    "trigger:protect_last_super_update",
+    "trigger:protect_super_rbac_assignment",
+    "trigger:record_message_created_event",
+    "trigger:record_message_deleted_event",
+    "trigger:revoke_instance_bridge_deleted_channel",
+    "trigger:revoke_instance_bridge_soft_deleted_channel",
+    "trigger:validate_instance_binding_group",
+    "trigger:validate_instance_bridge_message",
+    "trigger:validate_registration_invite_use"
+  ],
+  "retiredMigrations": [
+    {
+      "id": "2026-08-10-server-encryption",
+      "checksum": "c9af2652aa817120a1b2b06230f4c8bd487b96da94579dbc22914e7457209393",
+      "compatibleChecksums": [
+        "e2139b1aeded7c3214b39fa6d9b92db4c93c700f34fba3d696f3ca489111b6bb"
+      ]
+    }
+  ],
+  "migrations": [
+    {
+      "id": "2026-04-05-private-groups",
+      "checksum": "b3928a0809526602b6f159138e03bfd00bc606746c225d632ee37f3df90885cd",
+      "compatibleChecksums": [
+        "99761940cafe4fa7b5fcbd7cf56a0892916a8638a80d65deb6ceeb9a8c313fdf",
+        "b3928a0809526602b6f159138e03bfd00bc606746c225d632ee37f3df90885cd"
+      ]
+    },
+    {
+      "id": "2026-04-09-registration-invites",
+      "checksum": "18ff38d766118ac1096a996bf4740a3681b58a02ad967c211a760a8a35a38e77",
+      "compatibleChecksums": [
+        "15b48e3d0b10f9b869f5a80f4af0181bf1456b604d83f1f6b50490db4ac76a49",
+        "18ff38d766118ac1096a996bf4740a3681b58a02ad967c211a760a8a35a38e77"
+      ]
+    },
+    {
+      "id": "2026-04-09-site-settings",
+      "checksum": "46b991a1fce263dffbc3b3d342be5b1fcd167b92d9bfc66b2b2101cfc76aaa81",
+      "compatibleChecksums": [
+        "46b991a1fce263dffbc3b3d342be5b1fcd167b92d9bfc66b2b2101cfc76aaa81",
+        "d651450cf5c09d1897355c61127a79cdcde6d45ea60875f39c26f5a643a8620d"
+      ]
+    },
+    {
+      "id": "2026-04-12-channel-avatar",
+      "checksum": "272bb9c162f922890d61088a48a91b785cbbcd7e73f12d75da5d8dab643f8d3d",
+      "compatibleChecksums": [
+        "1248f386477de0a560f68559292b60242d4330b1ea92059483b31d7ca20b12da",
+        "272bb9c162f922890d61088a48a91b785cbbcd7e73f12d75da5d8dab643f8d3d"
+      ]
+    },
+    {
+      "id": "2026-04-18-admin-session-version",
+      "checksum": "67b9c7fa1ba325a28884a47b6945ad988f3b8a56b6e3e45fb078ead46dc5dd28",
+      "compatibleChecksums": [
+        "67b9c7fa1ba325a28884a47b6945ad988f3b8a56b6e3e45fb078ead46dc5dd28",
+        "a7efc6b468ec395f27b24def1ab8c2a99f1040efdfc8cbd5a75e7db1b1c8d3c5"
+      ]
+    },
+    {
+      "id": "2026-04-19-gc-maintenance",
+      "checksum": "dd37ff54ec7a7a63ce438f6b5b95b93f3a463364d6efbdc490bed7992c25f77a",
+      "compatibleChecksums": [
+        "6c6c9061a49fb653f21b9cb8fcbcd1ef1fa5fc129bb501e10c6533ecc719daa5",
+        "dd37ff54ec7a7a63ce438f6b5b95b93f3a463364d6efbdc490bed7992c25f77a"
+      ]
+    },
+    {
+      "id": "2026-07-02-message-read-badges",
+      "checksum": "7f9dd4e06ea3b3455899745fb89f936c983ca8d48b66184d0d0346f551d8030e",
+      "compatibleChecksums": [
+        "58dc22024e3a398955992c2aa2f95e7b09b3cf0e45839ad7ac7b10fecb0dcaaf",
+        "7f9dd4e06ea3b3455899745fb89f936c983ca8d48b66184d0d0346f551d8030e"
+      ]
+    },
+    {
+      "id": "2026-07-09-uploaded-files",
+      "checksum": "becc4c32640b0372f80034550ed24d48585d14b822f2067168b825c6440d9b2a",
+      "compatibleChecksums": [
+        "617d416b0d575b57fff2046d96bba4d95b52643a7fb71e26b6471928380a2dce",
+        "becc4c32640b0372f80034550ed24d48585d14b822f2067168b825c6440d9b2a"
+      ]
+    },
+    {
+      "id": "2026-07-28-general-channel",
+      "checksum": "1376739f8af2e85f2623fb99b7079fbe0a3816a268338eb716971452b390887a",
+      "compatibleChecksums": [
+        "1376739f8af2e85f2623fb99b7079fbe0a3816a268338eb716971452b390887a",
+        "d3ae289c023b11a18f4d9f20e76f8eeb3d3a97b76c7ee0158a31c6c38d7eb8d3"
+      ]
+    },
+    {
+      "id": "2026-07-29-registration-invite-usage",
+      "checksum": "460de4e20b6373eb583fcf1c156390df81ed7b2cd472106fc7396656344143a6",
+      "compatibleChecksums": [
+        "29d16fdcb9c943ba820a9af9d1b17c7758e809ad5acbe1e6518dad92ac438500",
+        "460de4e20b6373eb583fcf1c156390df81ed7b2cd472106fc7396656344143a6"
+      ]
+    },
+    {
+      "id": "2026-08-12-telegram-bridge",
+      "checksum": "25f0fe6c4cdf033c655804ad90e92328ac1c4d7f2a32d068ec1386743445c248",
+      "compatibleChecksums": [
+        "25f0fe6c4cdf033c655804ad90e92328ac1c4d7f2a32d068ec1386743445c248",
+        "b6598a89f76e9d391682f8806f57a346f669c6dc1f6fd2d8e68cc388af394b17"
+      ]
+    },
+    {
+      "id": "2026-08-12-telegram-files",
+      "checksum": "cc305978df880a7baea46df21bfbc2bd91564320f8f5353a53d3b0485fab6a7f",
+      "compatibleChecksums": [
+        "1279bf073067c8da858d36f61a11e86a204263ca082e48f1c1f9b010e3c41f6f",
+        "cc305978df880a7baea46df21bfbc2bd91564320f8f5353a53d3b0485fab6a7f"
+      ]
+    },
+    {
+      "id": "2026-08-20-user-ban-expiry",
+      "checksum": "48742b399a3a1ff2cd847abd02a94239e31aabd35c9b0b8c0cbe2713b5cef550",
+      "compatibleChecksums": [
+        "48742b399a3a1ff2cd847abd02a94239e31aabd35c9b0b8c0cbe2713b5cef550",
+        "a9721ab8d240aac0ee21c3c3df8e44caf38a431469491e6cebc6d2e27e587845"
+      ]
+    },
+    {
+      "id": "2026-08-30-mobile-client-v1",
+      "checksum": "41aa210d9c8c8bec45a22108f6307bc260b3e553b79f57d4f2de27052b7ade4e",
+      "compatibleChecksums": [
+        "41aa210d9c8c8bec45a22108f6307bc260b3e553b79f57d4f2de27052b7ade4e",
+        "e81fd9aafecbdd7a6d5b1d7b793df03a84bae300ed20edebe017bb386a2e3bf8"
+      ]
+    },
+    {
+      "id": "2026-08-30-native-client-hardening",
+      "checksum": "91369213bd7fb739b2b9406a6acae30214bf01e57b4e76b8403fd6403a1dfaee",
+      "compatibleChecksums": [
+        "339ea3a7118dd8c6dd02c72ed41be94a706838c8cf6865bad73d77f1d778f57d",
+        "91369213bd7fb739b2b9406a6acae30214bf01e57b4e76b8403fd6403a1dfaee"
+      ]
+    },
+    {
+      "id": "2026-08-30-pinned-messages",
+      "checksum": "6b8609ad0a98735c3ee52cf5a8b3e9e71e164e6624cebbab6422dc8851b134b3",
+      "compatibleChecksums": [
+        "6633cfbbed88d1d13013bb98866cec693922e70928fb306eec20136348680efb",
+        "6b8609ad0a98735c3ee52cf5a8b3e9e71e164e6624cebbab6422dc8851b134b3"
+      ]
+    },
+    {
+      "id": "2026-09-01-message-mentions",
+      "checksum": "ee5201225a5310b6d5fcc80a5d405671675e68fa7f340afe47dcba6dfa911fce",
+      "compatibleChecksums": [
+        "31642216c958d968fbb356d8d5d1daa17c76c88e2bcd17b1255110c534a9f102",
+        "ee5201225a5310b6d5fcc80a5d405671675e68fa7f340afe47dcba6dfa911fce"
+      ]
+    },
+    {
+      "id": "2026-09-02-voice-messages",
+      "checksum": "71d9c0ffb7b57ec74de03a0f3444946b19deeaac24da911a1372b7d1615461ae",
+      "compatibleChecksums": [
+        "71d9c0ffb7b57ec74de03a0f3444946b19deeaac24da911a1372b7d1615461ae",
+        "9ad4321b3bf33e8a13fec48595e90dee1dc0bd6cd3be509c883374921c436937"
+      ]
+    },
+    {
+      "id": "2026-09-04-message-replies",
+      "checksum": "217b05dfbecab156d5a1eff6886dbfce0de00887ab2bde1b2306275a3014a805",
+      "compatibleChecksums": [
+        "16f47101c1daa128ac09b2003dd8be96d2312f7a75e0661643a3df014fcf976a",
+        "217b05dfbecab156d5a1eff6886dbfce0de00887ab2bde1b2306275a3014a805"
+      ]
+    },
+    {
+      "id": "2026-09-11-r2-cleanup-guards",
+      "checksum": "b0ec459ec47eea567ca71bb77eb41becad2eae1130a2f66ce8bc14b62986188d",
+      "compatibleChecksums": [
+        "40c9450c92fb1d6bb4d27a22e85f73f60fc4c3f721227e5d728044a3982f335c",
+        "b0ec459ec47eea567ca71bb77eb41becad2eae1130a2f66ce8bc14b62986188d"
+      ]
+    },
+    {
+      "id": "2026-09-11-user-blocks",
+      "checksum": "3f3feeb0b6d4d07bcd21dd0668efcfc217b382fd4aa8443b40446abc3814d838",
+      "compatibleChecksums": [
+        "3f3feeb0b6d4d07bcd21dd0668efcfc217b382fd4aa8443b40446abc3814d838",
+        "933a98e1c16879aaa8e098b45ef56eb0b3a875ed8bd16d9c78b0ad7d9acbca2e"
+      ]
+    },
+    {
+      "id": "2026-09-12-r2-reference-invariants",
+      "checksum": "07113e64bb09bcf6d7fdafee8bed0e3cb6f31da7121934354350ac1174bb107a",
+      "compatibleChecksums": [
+        "07113e64bb09bcf6d7fdafee8bed0e3cb6f31da7121934354350ac1174bb107a",
+        "bcd0a6d103990a5a4f9de8223bdb3b62ad4543ed6d37aa80f5ef78dd197d8a20"
+      ]
+    },
+    {
+      "id": "2026-09-12-user-bio",
+      "checksum": "2f1246823389fd6c83a7319daf0b118a6425f9207c30424bd089aad02f6a8d42",
+      "compatibleChecksums": [
+        "2f1246823389fd6c83a7319daf0b118a6425f9207c30424bd089aad02f6a8d42",
+        "df343f9bd825d1779be1b8288c3d6934f0d011ec558cca73d947052c2f4cee63"
+      ]
+    },
+    {
+      "id": "2026-09-19-instance-bridge",
+      "checksum": "8e571a5cbd19c6cedc5e87baac34953242c0a3f81f127c4bbe57bf3f3c82f93a",
+      "compatibleChecksums": [
+        "8e571a5cbd19c6cedc5e87baac34953242c0a3f81f127c4bbe57bf3f3c82f93a",
+        "99feface23350a9cf4d4c5ed580d782327126d0ffe6517f03748d4ce4fbdee16"
+      ]
+    },
+    {
+      "id": "2026-09-26-telegram-notifications",
+      "checksum": "a64855cb22bcec48ca19fc83436c1cead5c50d999f6226ef24252b6e0f015300",
+      "compatibleChecksums": [
+        "a64855cb22bcec48ca19fc83436c1cead5c50d999f6226ef24252b6e0f015300",
+        "b3c0a2b93b4e9d7640505153c55bb21bbb07fda01fde2ca130d99fc657e8fffd"
+      ]
+    },
+    {
+      "id": "2026-10-05-user-login-info",
+      "checksum": "9986c2aaff18728586d596331a9c0b573decfdc73d7af02363e13e79796ed4c9",
+      "compatibleChecksums": [
+        "35fb52149c77631d4d99543fa046bdddfc1d9fc8f6ed961b5aba8b33b185c13d",
+        "9986c2aaff18728586d596331a9c0b573decfdc73d7af02363e13e79796ed4c9"
+      ]
+    },
+    {
+      "id": "2026-10-05-user-webrtc",
+      "checksum": "37e2ab450e3e24561bd177c5fbeaf9febb147d0d7b4b72945b538bfa47dddad8",
+      "compatibleChecksums": [
+        "37e2ab450e3e24561bd177c5fbeaf9febb147d0d7b4b72945b538bfa47dddad8",
+        "c275686ced7cfc22aa08b76ac9464ddce3b94ccf7deee0f197a6a7717de11d3a"
+      ]
+    },
+    {
+      "id": "2026-10-05-users-login-history",
+      "checksum": "9bf144e12247b87e28d22c557d1f346a9c903c3762f78ca33d3c64ba6f5920e4",
+      "compatibleChecksums": [
+        "9bf144e12247b87e28d22c557d1f346a9c903c3762f78ca33d3c64ba6f5920e4",
+        "f77f6f0aef2ef8c3766166a5008c9c196a29fe1e88ef5eb00de481cfd93e0a01"
+      ]
+    },
+    {
+      "id": "2026-10-06-rbac",
+      "checksum": "6f7bca0b271b068d7070a6ce0c26a2623b6ea7bdf765200b2968308fc9fbef73",
+      "compatibleChecksums": [
+        "2c72856fd602aa0a9bba61b9842d2df952b6e3e0d822a2e0e91a1bd5368f8c50",
+        "6f7bca0b271b068d7070a6ce0c26a2623b6ea7bdf765200b2968308fc9fbef73"
+      ]
+    },
+    {
+      "id": "2026-10-11-telegram-notification-budgets",
+      "checksum": "f0d0f300401fbf76293883e50805dbb39c55a867450f2ac4d27e34b46246ad41",
+      "compatibleChecksums": [
+        "a559bd2e1e8c5157a6aa79fbb10c41f720efb8f26260f4f01fab485bf08dc78e",
+        "f0d0f300401fbf76293883e50805dbb39c55a867450f2ac4d27e34b46246ad41"
+      ]
+    },
+    {
+      "id": "2026-10-23-conversation-query-index",
+      "checksum": "7f89c6ec57017f0de7dd5997c2129ba02ff95e69b11aa71f13a5237bc93e91cd",
+      "compatibleChecksums": [
+        "4e3776bee8d6a4150b2dc606fcd0215d2bd8acd32b311e5b66d6294b349a5344",
+        "7f89c6ec57017f0de7dd5997c2129ba02ff95e69b11aa71f13a5237bc93e91cd"
+      ]
+    },
+    {
+      "id": "2026-10-31-telegram-direct-messages",
+      "checksum": "ae6170142cfc0cfd0d44cd46c1da97fc2516fffb520d1c2060ae4d4b9968899b",
+      "compatibleChecksums": [
+        "ae6170142cfc0cfd0d44cd46c1da97fc2516fffb520d1c2060ae4d4b9968899b",
+        "dab4de2ce3db04ea99367f3a7f5d80e473d2ae0e7560c5512bd955ddd224f3df"
+      ]
+    },
+    {
+      "id": "2026-11-12-message-recall-and-contact-aliases",
+      "checksum": "b82b7006b448661d7c25a002b95bae02d0b7cf671b78dcfe58e88f45752237b4",
+      "compatibleChecksums": [
+        "74d24ad84f028ff847860d2b586e5085bc85526e57d47e79870850dc2c873aa5",
+        "b82b7006b448661d7c25a002b95bae02d0b7cf671b78dcfe58e88f45752237b4"
+      ]
+    },
+    {
+      "id": "2026-11-28-member-presence",
+      "checksum": "47f3de7f7330585b3a5fb78be1436f29241fc3aa16ba6f5db2b0d63d61f09c63",
+      "compatibleChecksums": [
+        "47f3de7f7330585b3a5fb78be1436f29241fc3aa16ba6f5db2b0d63d61f09c63",
+        "4f60668be71fc643d47640f25ea7b27abd94f37bda7476f7965e03ff6fe5b8fa"
+      ]
+    }
+  ]
+}

@@ -4,6 +4,7 @@ import { cookieRequestAllowed, extractSessionToken } from './session-cookie.ts';
 import { resolvePolicy } from './rbac/policies.ts';
 import { authorizedDatabase, checkPolicy, policyAssertion, runAuthorizedBatch } from './rbac/authorization.ts';
 import { ApiError } from './errors.js';
+import { touchUserPresence } from './presence.js';
 
 export async function authMiddleware(c, next) {
   if (new URL(c.req.url).pathname.startsWith('/api/admin/')) c.header('Cache-Control', 'private, no-store');
@@ -27,6 +28,11 @@ export async function authMiddleware(c, next) {
   }
 
   c.set('session', result.session);
+  // 管理端在线状态的数据来源；节流写入且失败不影响业务请求。
+  try {
+    const presence = touchUserPresence(c.env, result.session.userId);
+    if (c.executionCtx?.waitUntil) c.executionCtx.waitUntil(presence);
+  } catch { /* 忽略 */ }
   await next();
 }
 

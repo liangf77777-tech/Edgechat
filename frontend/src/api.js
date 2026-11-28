@@ -107,6 +107,10 @@ export default {
   callConfig(roomId) {
     return request(`/calls/${roomId}/config`, { signal: timeoutSignal(10000) });
   },
+  // 仅用于让管理端看到"在线"；不返回任何成员数据。
+  presencePing() {
+    return request('/presence/ping', { method: 'POST' });
+  },
   callAction(roomId, body) {
     return request(`/calls/${roomId}/action`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body, signal: timeoutSignal(10000), keepalive: ['hangup', 'reject'].includes(body.type)

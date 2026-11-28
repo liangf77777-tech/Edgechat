@@ -84,3 +84,36 @@
   .admin-users .admin-table-footer .inline-actions { width: 100%; }
   .admin-users .admin-table-footer .ui-button { flex: 1; }
 }
+
+/* 在线状态：圆点 + 文字，离线用低对比度，避免和封禁状态抢注意力。 */
+.admin-presence {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--admin-space-3xs);
+  font-weight: 600;
+  color: var(--admin-muted);
+  white-space: nowrap;
+}
+
+.admin-presence__dot {
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+  background: var(--admin-faint);
+  flex: 0 0 auto;
+}
+
+.admin-presence--online {
+  color: var(--admin-green);
+}
+
+.admin-presence--online .admin-presence__dot {
+  background: var(--admin-green);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--admin-green) 18%, transparent);
+}
+
+.admin-presence__hint {
+  font-size: 0.78rem;
+  color: var(--admin-muted);
+  font-variant-numeric: tabular-nums;
+}

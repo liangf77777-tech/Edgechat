@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import { Clock3, RotateCcw, RotateCw } from "@lucide/vue";
-import { formatTime, t } from "../../i18n.js";
+import { formatPreciseDateTime, formatTime, t } from "../../i18n.js";
 import UiAvatar from "../ui/Avatar.vue";
 import MessageAttachment from "./MessageAttachment.vue";
 import MessageMarkdown from "./MessageMarkdown.vue";
@@ -31,7 +31,10 @@ const emit = defineEmits<{
 // 每行依赖自身消息，而不是整个列表；追加消息时旧行无需重新生成气泡。
 const own = computed(() => props.msg.sender.kind !== "external"
 	&& Number(props.msg.sender.id) === Number(props.currentUserId));
-const time = computed(() => props.msg.createdAt ? formatTime(props.msg.createdAt) : "");
+// 管理员需要精确定位到"哪一天几点几分"，普通成员仍只看时分，保持界面干净。
+const time = computed(() => props.msg.createdAt
+	? (props.canModerate ? formatPreciseDateTime(props.msg.createdAt) : formatTime(props.msg.createdAt))
+	: "");
 </script>
 
 <template>
@@ -81,7 +84,7 @@ const time = computed(() => props.msg.createdAt ? formatTime(props.msg.createdAt
 					<button type="button" :aria-label="t('chat.retryMessage')" :title="t('chat.retryMessage')" @click="emit('retry', msg.clientMessageId!)"><RotateCw :size="16" /></button>
 				</template>
 			</div>
-			<span v-else class="message-time">{{ time }}</span>
+			<span v-else class="message-time" :class="{ 'message-time--precise': canModerate }">{{ time }}</span>
 		</div>
 	</article>
 </template>
@@ -168,6 +171,16 @@ const time = computed(() => props.msg.createdAt ? formatTime(props.msg.createdAt
   color: var(--chat-muted);
   white-space: nowrap;
   user-select: none;
+  /* 管理员看到的是完整日期+秒，等宽数字避免逐行跳动。 */
+  font-variant-numeric: tabular-nums;
+}
+/* 精确时间太长，放回正文流右下角，不再绝对定位压住气泡内容。 */
+.message-time--precise {
+  position: static;
+  display: block;
+  margin-top: 4px;
+  text-align: right;
+  opacity: 0.85;
 }
 .message-bubble__reply { margin-bottom: 5px; }
 .message-delivery {

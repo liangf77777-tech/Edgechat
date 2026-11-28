@@ -1,4 +1,4 @@
-import { CALL_HEARTBEAT_MS, CALL_MAX_MS, CALL_RING_MS, validCallId, validCallMode, type CallAction } from '../../../shared/voice-call.ts';
+import { CALL_HEARTBEAT_MS, CALL_MAX_MS, CALL_RING_MS, CALL_ICE_BATCH_MAX, validCallId, validCallMode, type CallAction } from '../../../shared/voice-call.ts';
 import { ApiError } from '../errors.js';
 
 export interface CallState {
@@ -38,14 +38,23 @@ export function nextCallState(call: CallState | null, action: CallAction, userId
   if (call.phase !== 'accepted') throw new ApiError('通话尚未接听', 409);
   if (action.type === 'restart') {
     if (!validCallMode(action.mode)) throw new ApiError('无效的连接方式', 400);
-    if (action.mode === call.mode) return call;
+    // 同模式也推进 revision：这就是 ICE restart，用来把 failed/disconnected 的连接拉回来。
     return { ...call, mode: action.mode, revision: call.revision + 1 };
   }
   if (!['offer', 'answer', 'ice'].includes(action.type)) throw new ApiError('无效的通话请求', 400);
   if (action.revision !== call.revision) throw new ApiError('通话协商已更新', 409);
   if ((action.type === 'offer' && !caller) || (action.type === 'answer' && caller)) throw new ApiError('无效的通话信令', 403);
   if (action.type === 'ice') {
-    if (!action.candidate || typeof action.candidate.candidate !== 'string' || action.candidate.candidate.length > 2048) throw new ApiError('无效的通话信令', 400);
+    // 兼容单条与批量：批量是默认路径，单条保留给旧客户端。
+    const batch = Array.isArray(action.candidates)
+      ? action.candidates
+      : (action.candidate ? [action.candidate] : []);
+    if (!batch.length || batch.length > CALL_ICE_BATCH_MAX) throw new ApiError('无效的通话信令', 400);
+    for (const candidate of batch) {
+      if (!candidate || typeof candidate.candidate !== 'string' || !candidate.candidate || candidate.candidate.length > 2048) {
+        throw new ApiError('无效的通话信令', 400);
+      }
+    }
   } else if (typeof action.sdp !== 'string' || action.sdp.length > 24_000 || !action.sdp.startsWith('v=0')) {
     throw new ApiError('无效的通话信令', 400);
   }

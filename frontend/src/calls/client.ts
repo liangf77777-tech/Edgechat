@@ -1,4 +1,7 @@
-import { CALL_RING_MS, CALL_STUN, type CallMode, type CallAction } from '../../../shared/voice-call.ts';
+import {
+  CALL_RING_MS, CALL_STUN, CALL_ICE_BATCH_DELAY_MS, CALL_CONNECT_TIMEOUT_MS,
+  CALL_RELAY_CONNECT_TIMEOUT_MS, type CallMode, type CallAction,
+} from '../../../shared/voice-call.ts';
 
 interface CallSession {
   callId: string; roomId: number; callerId: number; calleeId: number; name: string;
@@ -7,7 +10,8 @@ interface CallSession {
 interface CallEvent extends CallSession {
   type: string; revision: number; expiresAt: number; reason?: string;
   users?: { id: number; name: string }[];
-  signal?: { type: 'offer' | 'answer' | 'ice'; sdp?: string; candidate?: RTCIceCandidateInit };
+  iceServers?: RTCIceServer[];
+  signal?: { type: 'offer' | 'answer' | 'ice'; sdp?: string; candidate?: RTCIceCandidateInit; candidates?: RTCIceCandidateInit[] };
 }
 export interface CallSnapshot {
   call: CallSession | null; phase: string; muted: boolean; route: string; needsPlay: boolean; duration: number;
@@ -42,6 +46,9 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
   let generation = 0;
   let revision = 0;
   let candidates: RTCIceCandidateInit[] = [];
+  let pendingCandidates: RTCIceCandidateInit[] = [];
+  let candidateTimer: ReturnType<typeof setTimeout>;
+  let recoverTimer: ReturnType<typeof setTimeout>;
   let fallbackTimer: ReturnType<typeof setTimeout>;
   let ringTimer: ReturnType<typeof setTimeout>;
   let heartbeat: ReturnType<typeof setInterval>;
@@ -68,13 +75,51 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     actionQueue = pending.catch(() => {});
     return pending;
   };
+  // 音频元素提前建好并挂到文档：放到 ontrack 里才创建会让首帧声音再晚几十毫秒。
+  function ensureAudio() {
+    if (!audio) {
+      try {
+        audio = createAudio();
+        audio.autoplay = true;
+        audio.setAttribute?.('playsinline', '');
+      } catch {
+        // 非浏览器环境（测试/SSR）没有 Audio 构造器，静默跳过。
+        audio = null;
+        return null;
+      }
+    }
+    return audio;
+  }
+  function flushCandidates(rev = revision) {
+    clearTimeout(candidateTimer);
+    if (!pendingCandidates.length) return;
+    const batch = pendingCandidates;
+    pendingCandidates = [];
+    void action('ice', { revision: rev, candidates: batch }).catch(error => {
+      // 通话已结束时残留批次直接丢弃，不要反过来触发一次错误上抛。
+      if (!call || error.status === 409) return;
+      void fail(error);
+    });
+  }
+  function queueCandidate(candidate: RTCIceCandidateInit, rev: number) {
+    // 一次 gathering 往往连出十几条候选；逐条 POST 会在信令队列里排成数秒，
+    // 合批后通常 1-3 次请求就能发完。
+    pendingCandidates.push(candidate);
+    if (pendingCandidates.length >= 8) flushCandidates(rev);
+    else {
+      clearTimeout(candidateTimer);
+      candidateTimer = setTimeout(() => flushCandidates(rev), CALL_ICE_BATCH_DELAY_MS);
+    }
+  }
   function closePeer() {
     clearTimeout(fallbackTimer);
+    clearTimeout(recoverTimer);
+    clearTimeout(candidateTimer);
+    pendingCandidates = [];
     if (peer) { peer.onicecandidate = null; peer.onconnectionstatechange = null; peer.ontrack = null; peer.close(); }
     peer = null;
     candidates = [];
-    if (audio) { audio.pause(); audio.srcObject = null; audio.remove?.(); }
-    audio = null;
+    if (audio) { audio.pause(); audio.srcObject = null; }
   }
   function reset() {
     generation++;
@@ -82,6 +127,8 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     clearInterval(heartbeat);
     clearInterval(clock);
     closePeer();
+    audio?.remove?.();
+    audio = null;
     stream?.getTracks().forEach(track => { track.stop(); });
     stream = null;
     call = null;
@@ -102,10 +149,20 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     onError(error);
     await hangup();
   }
-  async function acquireMedia(epoch) {
-    const media = await getMedia();
-    // 用户可在授权弹窗仍打开时取消，迟到的媒体流不能留在后台采集。
-    if (epoch !== generation) { media.getTracks().forEach(track => { track.stop(); }); return false; }
+  // 麦克风授权（首次要等用户在弹窗点确认）与 TURN 能力查询并行，
+  // 拨打/接听都少一个串行往返。
+  async function prepareMedia(epoch: number, needsTurn: boolean) {
+    const [config, media] = await Promise.all([api.callConfig(call.roomId), getMedia()]);
+    if (epoch !== generation) {
+      // 用户可在授权弹窗仍打开时取消，迟到的媒体流不能留在后台采集。
+      media.getTracks().forEach(track => { track.stop(); });
+      return false;
+    }
+    turnAvailable = config.turnAvailable;
+    if (needsTurn && !turnAvailable) {
+      media.getTracks().forEach(track => { track.stop(); });
+      throw new Error('call.turnUnavailable');
+    }
     stream = media;
     return true;
   }
@@ -121,12 +178,9 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     call = { callId: crypto.randomUUID(), roomId: Number(room.id), callerId: userId,
       calleeId: room.otherUser.id, name: room.otherUser.displayName || room.otherUser.username || room.name, mode };
     phase = 'permission'; change();
+    ensureAudio();
     try {
-      const config = await api.callConfig(call.roomId);
-      if (epoch !== generation) return;
-      turnAvailable = config.turnAvailable;
-      if (mode === 'relay' && !turnAvailable) throw new Error('call.turnUnavailable');
-      if (!await acquireMedia(epoch)) return;
+      if (!await prepareMedia(epoch, mode === 'relay')) return;
       phase = 'calling'; change();
       await action('start', { mode });
       if (epoch === generation) startTimers();
@@ -136,12 +190,9 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     if (phase !== 'incoming') return;
     const epoch = generation;
     phase = 'permission'; change();
+    ensureAudio();
     try {
-      const config = await api.callConfig(call.roomId);
-      if (epoch !== generation) return;
-      turnAvailable = config.turnAvailable;
-      if ((mode === 'relay' || call.mode === 'relay') && !turnAvailable) throw new Error('call.turnUnavailable');
-      if (!await acquireMedia(epoch)) return;
+      if (!await prepareMedia(epoch, mode === 'relay' || call.mode === 'relay')) return;
       phase = 'connecting'; change();
       await action('accept', { mode });
       if (epoch === generation) startTimers();
@@ -158,7 +209,17 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     fallbackTimer = setTimeout(() => {
       if (call?.mode === 'auto' && turnAvailable) void switchMode('relay');
       else void fail(new Error('call.connectionFailed'));
-    }, call?.mode === 'relay' ? 20_000 : 12_000);
+    }, call?.mode === 'relay' ? CALL_RELAY_CONNECT_TIMEOUT_MS : CALL_CONNECT_TIMEOUT_MS);
+  }
+  // disconnected 常是短暂抖动，WebRTC 自己会恢复；给它一个短窗口，
+  // 仍然不通就立刻降级/重协商，而不是干等整个连接超时。
+  function scheduleRecover(current: RTCPeerConnection, delay: number) {
+    clearTimeout(recoverTimer);
+    recoverTimer = setTimeout(() => {
+      if (peer !== current || current.connectionState === 'connected') return;
+      if (call?.mode === 'auto' && turnAvailable) void switchMode('relay');
+      else if (call) void action('restart', { mode: call.mode }).catch(() => {});
+    }, delay);
   }
   async function negotiate(event: CallEvent) {
     if (event.revision <= revision) return;
@@ -172,34 +233,36 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     clearTimeout(ringTimer);
     let iceServers: RTCIceServer[] = CALL_STUN;
     if (event.mode === 'relay') {
-      const config = await api.callIce(call.roomId, call.callId, clientId);
+      // 服务端在接听同一趟就把 TURN 凭据下发，省掉一次 /ice 往返；老服务端仍走兜底。
+      iceServers = event.iceServers || (await api.callIce(call.roomId, call.callId, clientId)).iceServers;
       if (epoch !== generation || event.revision !== revision) return;
-      iceServers = config.iceServers;
     }
+    if (epoch !== generation) return;
     const current = createPeer({ iceServers, iceTransportPolicy: event.mode === 'relay' ? 'relay' : 'all' });
     peer = current;
     stream.getTracks().forEach(track => { current.addTrack(track, stream); });
     current.onicecandidate = e => {
-      if (peer === current && e.candidate) void action('ice', { revision: event.revision, candidate: e.candidate.toJSON() }).catch(error => {
-        if (peer === current) void fail(error);
-      });
+      if (peer === current && e.candidate) queueCandidate(e.candidate.toJSON(), event.revision);
     };
     current.ontrack = e => {
       if (peer !== current) return;
-      audio = createAudio();
-      audio.autoplay = true;
-      audio.srcObject = e.streams[0] || new MediaStream([e.track]);
-      void audio.play().catch(() => { needsPlay = true; change(); });
+      const element = ensureAudio();
+      if (!element) return;
+      element.srcObject = e.streams[0] || new MediaStream([e.track]);
+      void element.play().catch(() => { needsPlay = true; change(); });
     };
     current.onconnectionstatechange = () => {
       if (peer !== current) return;
       if (current.connectionState === 'connected') {
         clearTimeout(fallbackTimer);
+        clearTimeout(recoverTimer);
         phase = 'connected';
         if (!connectedAt) connectedAt = Date.now();
         route = event.mode === 'relay' ? 'TURN' : 'P2P'; change();
-      } else if (['failed', 'disconnected'].includes(current.connectionState)) {
-        phase = 'connecting'; change(); connectionTimeout();
+      } else if (current.connectionState === 'failed') {
+        phase = 'connecting'; change(); scheduleRecover(current, 0);
+      } else if (current.connectionState === 'disconnected') {
+        phase = 'connecting'; change(); scheduleRecover(current, 2_500);
       }
     };
     connectionTimeout();
@@ -238,8 +301,13 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     const signal = event.signal;
     const current = peer;
     if (signal.type === 'ice') {
-      if (current.remoteDescription) await current.addIceCandidate(signal.candidate);
-      else candidates.push(signal.candidate);
+      const batch = signal.candidates?.length ? signal.candidates : (signal.candidate ? [signal.candidate] : []);
+      for (const candidate of batch) {
+        try {
+          if (current.remoteDescription) await current.addIceCandidate(candidate);
+          else candidates.push(candidate);
+        } catch { /* 单条重复/过期候选不影响其余候选 */ }
+      }
       return;
     }
     await current.setRemoteDescription({ type: signal.type, sdp: signal.sdp });

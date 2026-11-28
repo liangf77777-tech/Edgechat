@@ -141,6 +141,8 @@ const DATE_FALLBACK = { year: 'numeric', month: 'short', day: 'numeric' };
 
 // 只缓存三个固定展示格式；自定义 options 保持原语义，不引入无限增长的全局缓存。
 const dateTimeFormatter = computed(() => createFormatter({ dateStyle: 'medium', timeStyle: 'short' }, DATETIME_FALLBACK));
+// 管理员检索需要精确到秒；单独缓存一个 formatter，避免逐条消息重建 Intl 实例。
+const preciseDateTimeFormatter = computed(() => createFormatter({ dateStyle: 'medium', timeStyle: 'medium' }, DATETIME_FALLBACK));
 const dateFormatter = computed(() => createFormatter({ dateStyle: 'medium' }, DATE_FALLBACK));
 const timeFormatter = computed(() => createFormatter({ hour: '2-digit', minute: '2-digit' }, { hour: '2-digit', minute: '2-digit' }));
 
@@ -159,6 +161,11 @@ function formatWith(value, options, formatter) {
 
 export function formatDateTime(value, options) {
   return formatWith(value, options, dateTimeFormatter);
+}
+
+// 精确到秒的本地时间，仅管理视角使用。
+export function formatPreciseDateTime(value) {
+  return formatWith(value, undefined, preciseDateTimeFormatter);
 }
 
 export function formatDate(value, options) {
