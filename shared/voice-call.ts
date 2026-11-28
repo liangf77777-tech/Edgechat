@@ -7,13 +7,16 @@ export interface CallAction {
   // 候选批量上报：每个候选单独一次 HTTP 往返会把建连拖到数秒，合并后通常只需 1-3 次请求。
   candidates?: CallIceCandidate[];
 }
-// 产品口径：通话固定走 TURN 中继。移动网络、对称 NAT、企业网络下 P2P 直连
-// 失败率高，且要等候选/超时才知道失败，用户体感就是"打不通、接通慢"。
-// 'auto' 只作为旧客户端入参保留，服务端与客户端都会归一到 'relay'。
-export const CALL_FORCED_MODE: CallMode = 'relay';
+// 连接的两种形态：
+// - auto  = 优先 P2P 直连（延迟最低、不经中继、不消耗中继带宽），直连不上再自动降级中继。
+// - relay = 强制中继（对称 NAT、企业网络、直连被策略封禁时用）。
+// 默认 auto：绝大多数网络下直连能通，且比中继少一跳，抖动和断线都更少。
+export const CALL_DEFAULT_MODE: CallMode = 'auto';
+// 保留旧名字：历史代码/旧客户端仍会 import 这个常量，语义改为"默认模式"。
+export const CALL_FORCED_MODE: CallMode = CALL_DEFAULT_MODE;
 
-export function normalizeCallMode(_mode?: unknown): CallMode {
-  return CALL_FORCED_MODE;
+export function normalizeCallMode(mode?: unknown): CallMode {
+  return mode === 'relay' ? 'relay' : 'auto';
 }
 
 export const CALL_RING_MS = 45_000;
@@ -23,15 +26,36 @@ export const CALL_HEARTBEAT_MS = 75_000;
 export const CALL_ICE_BATCH_MAX = 24;
 // 首个候选立即发出，其余用这个窗口合批：30ms 在真实网络下也会被感知成"慢半拍"。
 export const CALL_ICE_BATCH_DELAY_MS = 15;
-// 连接判定窗口：中继候选数量少，超过这个时间基本可以判定失败，直接重连而不是干等。
-export const CALL_CONNECT_TIMEOUT_MS = 6_000;
+// 直连判定窗口：到点仍未 connected 就自动降级到中继，而不是挂断。
+// 5 秒是"用户还愿意等"和"再等就是卡在连接中"之间的分界。
+export const CALL_DIRECT_CONNECT_TIMEOUT_MS = 5_000;
+// 中继判定窗口：中继候选少、握手链路长，给它更宽的窗口。
 export const CALL_RELAY_CONNECT_TIMEOUT_MS = 9_000;
-// disconnected 后的观察窗口；仍不恢复就立刻 ICE restart。
+// 纯 P2P（无 TURN 可用）时的判定窗口。
+export const CALL_CONNECT_TIMEOUT_MS = 8_000;
+// disconnected 后的观察窗口；仍不恢复就立刻做 in-band ICE restart。
+// 1.2s 足够覆盖基站切换的瞬时中断，又不会让用户听出明显的"断线"。
 export const CALL_ICE_RESTART_DELAY_MS = 1_200;
-// 仅旧客户端兜底用，服务端不再下发 STUN。
-export const CALL_STUN = [
+// 同一通电话内 in-band ICE restart 的次数上限，超过才退化到完整重协商。
+export const CALL_INBAND_RESTART_LIMIT = 6;
+// 语音档位的 opus 参数：带内 FEC 抗丢包、关闭 DTX 避免"忽有忽无"、单声道、32kbps 足够清晰。
+export const CALL_OPUS_FMTP = ['useinbandfec=1', 'usedtx=0', 'stereo=0', 'sprop-stereo=0', 'maxaveragebitrate=32000', 'minptime=10'];
+export const CALL_OPUS_PTIME = 20;
+// 抖动缓冲目标（毫秒）：太小会卡顿，太大延迟高。语音 120-200ms 是舒适区。
+export const CALL_JITTER_BUFFER_TARGET_MS = 140;
+// 发送码率上限（bps）：语音 40k 足够，弱网下也不会把上行塞满导致排队抖动。
+export const CALL_MAX_AUDIO_BITRATE = 40_000;
+// 多组 STUN 并行探测：单一 STUN 被墙/超时是"直连失败"的头号原因。
+// 浏览器会同时对每个 STUN 发包，先回来的候选先用于建连，失败的不会阻塞。
+export const CALL_STUN_SERVERS: RTCIceServer[] = [
+  // 端口 53 会被浏览器拦截，只保留 3478。
   { urls: 'stun:stun.cloudflare.com:3478' },
+  { urls: 'stun:stun.miwifi.com:3478' },
+  { urls: 'stun:stun.qq.com:3478' },
+  { urls: 'stun:stun.l.google.com:19302' },
 ];
+// 旧客户端兜底用，等价于上面的第一组。
+export const CALL_STUN = CALL_STUN_SERVERS;
 
 export function validCallId(value: unknown): value is string {
   return typeof value === 'string' && /^[a-f0-9-]{36}$/i.test(value);

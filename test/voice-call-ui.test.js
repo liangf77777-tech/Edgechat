@@ -4,21 +4,21 @@ import { readFileSync } from 'node:fs';
 
 const read = path => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
 
-test('calls are TURN-only in the UI: no P2P switch, relay badge and waiting hint', () => {
-  const chatPage = read('frontend/src/pages/ChatPage.vue');
-  assert.doesNotMatch(chatPage, /<option value="auto">P2P<\/option>/);
-  assert.doesNotMatch(chatPage, /chat-call-mode/);
+test('calls prefer direct P2P and label the real transport in the UI', () => {
   const bar = read('frontend/src/components/chat/VoiceCallBar.vue');
-  assert.match(bar, /call\.turnOnly/);
+  // 连接路径由真实协商结果显示：直连 / 中继 / 直连优先。
+  assert.match(bar, /call\.p2p/);
+  assert.match(bar, /call\.relay/);
+  assert.match(bar, /call\.directPreferred/);
+  assert.match(bar, /linkLabel/);
   assert.match(bar, /call\.waiting/);
   assert.match(bar, /voice-call-bar__pulse/);
   assert.match(bar, /:data-phase="state\.phase"/);
   for (const locale of ['zh-CN', 'en-US', 'zh-TW']) {
     const source = read(`frontend/src/locales/${locale}.js`);
-    for (const key of ['call.turnOnly', 'call.waiting', 'call.muted']) {
+    for (const key of ['call.p2p', 'call.relay', 'call.directPreferred', 'call.waiting', 'call.muted']) {
       assert.ok(source.includes(`'${key}'`), `${locale} 缺少 ${key}`);
     }
-    assert.doesNotMatch(source, /只能使用 P2P|Only P2P is available|只能使用 P2P/);
   }
 });
 
@@ -68,19 +68,32 @@ test('mobile calls keep the mic alive: audio session, track repair and no pagehi
   assert.match(hook, /requestNativeMicrophonePermission/);
 });
 
-test('client pins relay transport and never falls back to STUN/P2P', () => {
+test('client prefers direct P2P with TURN as the automatic fallback', () => {
   const client = read('frontend/src/calls/client.ts');
-  assert.match(client, /iceTransportPolicy: 'relay'/);
-  assert.doesNotMatch(client, /CALL_STUN/);
-  assert.doesNotMatch(client, /'P2P'/);
-  assert.match(client, /normalizeCallMode/);
+  // 直连优先：只有显式选中继时才把传输策略限制为 relay。
+  assert.match(client, /iceTransportPolicy: relayOnly \? 'relay' : 'all'/);
+  assert.match(client, /iceCandidatePoolSize/);
+  // 断线不做重建，先在同一连接上换 ICE 路径。
+  assert.match(client, /iceRestart: true/);
+  assert.match(client, /function inbandRestart/);
+  // 语音档 opus 参数与抖动缓冲。
+  assert.match(client, /preferSpeechProfile/);
+  assert.match(client, /jitterBufferTarget/);
+  assert.match(client, /selectedRoute/);
+  assert.match(client, /onNetworkChange/);
   const shared = read('shared/voice-call.ts');
-  assert.match(shared, /CALL_FORCED_MODE: CallMode = 'relay'/);
+  assert.match(shared, /CALL_DEFAULT_MODE: CallMode = 'auto'/);
+  assert.match(shared, /CALL_STUN_SERVERS/);
+  assert.match(shared, /CALL_DIRECT_CONNECT_TIMEOUT_MS/);
+  const turn = read('worker/src/calls/turn.ts');
+  assert.match(turn, /stunIceServers/);
+  assert.match(turn, /callIceServers/, 'TURN 不可用时退回 STUN-only，而不是禁止通话');
   const state = read('worker/src/calls/state.ts');
   assert.match(state, /normalizeCallMode\(action\.mode\)/);
   const room = read('worker/src/do/VoiceCall.ts');
-  assert.match(room, /TURN 尚未配置，无法发起通话/);
   assert.match(room, /waitUntil/);
+  // 缺少 TURN 不再拦截发起/接听。
+  assert.doesNotMatch(room, /TURN 尚未配置，无法发起通话/);
 });
 
 test('R2 binding stays wired for uploads when the account enables R2', () => {

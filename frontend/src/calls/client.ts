@@ -1,7 +1,8 @@
 import {
   CALL_RING_MS, CALL_ICE_BATCH_DELAY_MS, CALL_CONNECT_TIMEOUT_MS,
-  CALL_RELAY_CONNECT_TIMEOUT_MS, CALL_ICE_RESTART_DELAY_MS,
-  normalizeCallMode, type CallMode, type CallAction,
+  CALL_RELAY_CONNECT_TIMEOUT_MS, CALL_DIRECT_CONNECT_TIMEOUT_MS, CALL_ICE_RESTART_DELAY_MS,
+  CALL_INBAND_RESTART_LIMIT, CALL_OPUS_FMTP, CALL_OPUS_PTIME, CALL_JITTER_BUFFER_TARGET_MS,
+  CALL_MAX_AUDIO_BITRATE, normalizeCallMode, type CallMode, type CallAction,
 } from '../../../shared/voice-call.ts';
 import { enterCallAudioSession, exitCallAudioSession, reassertCallAudioSession } from './audio-session.ts';
 import { createRemoteAudio } from './remote-audio.ts';
@@ -42,9 +43,9 @@ const MIC_WATCH_INTERVAL_MS = 2_000;
 const MIC_STALL_LIMIT = 2;
 const MIC_SILENT_LIMIT = 3;
 const MIC_SILENT_LEVEL = 0.0005;
-// 移动网络抖动会连续触发 disconnected；每次 restart 都是完整重协商，
-// 不加冷却会打成一串 restart，反而把已经建立的媒体通道拆掉。
-const RESTART_COOLDOWN_MS = 2_500;
+// 移动网络抖动会连续触发 disconnected；每次重连都要花时间，
+// 不加冷却会打成一串重连，反而把已经建立的媒体通道拆掉。
+const RESTART_COOLDOWN_MS = 1_500;
 const MAX_RESTARTS = 5;
 
 function createClientId(): string {
@@ -58,6 +59,83 @@ function createClientId(): string {
   bytes[8] = (bytes[8] & 0x3f) | 0x80;
   const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+/**
+ * 把 SDP 里的 opus 调到"语音档"：
+ * - useinbandfec=1  带内 FEC，丢包时用前一个包冗余重建，移动网络最有效的一项
+ * - usedtx=0        关闭静音不连续发送，避免对方听到"忽有忽无"的断续感
+ * - stereo=0        语音不需要立体声，省一半码率
+ * - maxaveragebitrate=32000  语音清晰度足够，弱网下不会把上行塞满造成排队抖动
+ * - a=ptime:20      20ms 打包，兼顾延迟与包头开销
+ * 两端都是本应用，参数一致，不会产生协商不一致。
+ */
+export function preferSpeechProfile(sdp: string): string {
+  if (typeof sdp !== 'string' || !sdp.startsWith('v=0')) return sdp;
+  const newline = sdp.includes('\r\n') ? '\r\n' : '\n';
+  const lines = sdp.split(/\r\n|\n/);
+  const opus = new Set<string>();
+  for (const line of lines) {
+    const match = /^a=rtpmap:(\d+)\s+opus\/48000(?:\/\d+)?/i.exec(line);
+    if (match) opus.add(match[1]);
+  }
+  if (!opus.size) return sdp;
+  const wanted = new Map<string, string>();
+  for (const item of CALL_OPUS_FMTP) {
+    const [key, value] = item.split('=');
+    wanted.set(key, value ?? '');
+  }
+  let hasPtime = false;
+  const out = lines.map(line => {
+    if (/^a=ptime:/i.test(line)) {
+      hasPtime = true;
+      return `a=ptime:${CALL_OPUS_PTIME}`;
+    }
+    const match = /^a=fmtp:(\d+)\s*(.*)$/i.exec(line);
+    if (!match || !opus.has(match[1])) return line;
+    const params = new Map<string, string>();
+    for (const part of match[2].split(';')) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      const [key, value = ''] = trimmed.split('=');
+      params.set(key, value);
+    }
+    for (const [key, value] of wanted) params.set(key, value);
+    const merged = [...params].map(([key, value]) => (value ? `${key}=${value}` : key)).join(';');
+    return `a=fmtp:${match[1]} ${merged}`;
+  });
+  if (!hasPtime) {
+    const index = out.findIndex(line => /^m=audio\s/i.test(line));
+    if (index >= 0) out.splice(index + 1, 0, `a=ptime:${CALL_OPUS_PTIME}`);
+  }
+  return out.join(newline);
+}
+
+/**
+ * 从 getStats 的 candidate-pair 判断媒体实际走的是直连还是中继。
+ * 只连上不代表走直连：ICE 可能选了 relay 候选对。用户看到的 "P2P / TURN" 必须是真的。
+ */
+export function selectedRoute(report: RTCStatsReport | Map<string, any> | null | undefined): string {
+  if (!report || typeof (report as any).forEach !== 'function') return '';
+  const entries: any[] = [];
+  (report as any).forEach((entry: any) => { if (entry) entries.push(entry); });
+  const locals = new Map<string, any>();
+  const remotes = new Map<string, any>();
+  for (const entry of entries) {
+    if (entry.type === 'local-candidate') locals.set(entry.id, entry);
+    else if (entry.type === 'remote-candidate') remotes.set(entry.id, entry);
+  }
+  let pair: any = null;
+  for (const entry of entries) {
+    if (entry.type !== 'candidate-pair') continue;
+    if (entry.state === 'succeeded' && entry.nominated) { pair = entry; break; }
+    if (!pair && (entry.selected || entry.state === 'succeeded')) pair = entry;
+  }
+  if (!pair) return '';
+  const local = locals.get(pair.localCandidateId);
+  const remote = remotes.get(pair.remoteCandidateId);
+  const relay = local?.candidateType === 'relay' || remote?.candidateType === 'relay';
+  return relay ? 'TURN' : 'P2P';
 }
 
 export function createVoiceCallClient({ api, userId, onChange, onError,
@@ -107,7 +185,10 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
   let repairPromise: Promise<void> | null = null;
   let lastRestartAt = 0;
   let restartCount = 0;
+  let inbandCount = 0;
+  let timeoutStage = 0;
   let heartbeatMisses = 0;
+  let lastTuneAt = 0;
 
   // 远端播放器由 remote-audio 统一管理：手势内预热、守护续播、失败上报。
   const remoteAudio = createRemoteAudio({ createAudio });
@@ -149,7 +230,7 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     // 一次 gathering 往往连出十几条候选；逐条 POST 会在信令队列里排成数秒，
     // 合批后通常 1-3 次请求就能发完。
     pendingCandidates.push(candidate);
-    // 本轮第一条候选直接发：中继只有少量候选，等满 15ms 窗口纯属额外延迟。
+    // 本轮第一条候选直接发：直连候选先到就先尝试，等满 15ms 窗口纯属额外延迟。
     if (!firstCandidateSent) {
       firstCandidateSent = true;
       flushCandidates(rev);
@@ -172,14 +253,20 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     stopWatchdog();
     pendingCandidates = [];
     firstCandidateSent = false;
-    if (peer) { peer.onicecandidate = null; peer.onconnectionstatechange = null; peer.ontrack = null; peer.close(); }
+    if (peer) {
+      peer.onicecandidate = null; peer.onconnectionstatechange = null;
+      peer.oniceconnectionstatechange = null; peer.ontrack = null;
+      peer.onicegatheringstatechange = null;
+      peer.close();
+    }
     peer = null;
     candidates = [];
     // 不要在这里清空 audio.srcObject：ICE restart 会新建 peer，新轨道到达前
     // 保留旧声音比瞬间静音更自然；真正的清理放在 reset()。
   }
   function releaseAudio() {
-    remoteAudio.dispose();
+    // 只解绑，不销毁播放器：销毁后再打第二通电话会没有远端声音。
+    remoteAudio.detach();
     remoteStream = null;
   }
   function reset() {
@@ -208,6 +295,8 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     repairCount = 0;
     lastRestartAt = 0;
     restartCount = 0;
+    inbandCount = 0;
+    timeoutStage = 0;
     heartbeatMisses = 0;
     repairPromise = null;
     exitCallAudioSession();
@@ -245,7 +334,7 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     track.onunmute = () => { if (guard()) setMicIssue(''); };
     track.onended = () => { if (guard()) { setMicIssue('blocked'); void repairMic(); } };
   }
-  // 麦克风授权（首次要等用户在弹窗点确认）与 TURN 能力查询并行，
+  // 麦克风授权（首次要等用户在弹窗点确认）与 ICE 能力查询并行，
   // 拨打/接听都少一个串行往返。
   async function prepareMedia(epoch: number, needsTurn: boolean) {
     enterCallAudioSession();
@@ -256,7 +345,8 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
       return false;
     }
     turnAvailable = config.turnAvailable;
-    if (needsTurn && !turnAvailable) {
+    // 只有显式要求中继且中继确实不可用时才拒绝；直连不需要中继凭据。
+    if (needsTurn && !turnAvailable && normalizeCallMode(call.mode) === 'relay') {
       stopMedia(media);
       throw new Error('call.turnUnavailable');
     }
@@ -297,7 +387,7 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     // 必须在点击的同一任务里：给远端播放器登记播放许可，否则安卓会静默拒绝远端流。
     remoteAudio.unlock();
     try {
-      if (!await prepareMedia(epoch, true)) return;
+      if (!await prepareMedia(epoch, forced === 'relay')) return;
       phase = 'calling'; change();
       await action('start', { mode: forced });
       if (epoch === generation) startTimers();
@@ -309,8 +399,9 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     phase = 'permission'; change();
     remoteAudio.unlock();
     try {
-      if (!await prepareMedia(epoch, true)) return;
-      call.mode = normalizeCallMode(mode);
+      const forced = normalizeCallMode(mode);
+      if (!await prepareMedia(epoch, forced === 'relay')) return;
+      call.mode = forced;
       phase = 'connecting'; change();
       await action('accept', { mode: call.mode });
       if (epoch === generation) startTimers();
@@ -321,6 +412,35 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     if (list?.length) return list[0];
     const all = stream?.getTracks?.() || [];
     return all.find(track => track.kind === 'audio') || null;
+  }
+  // 发送侧参数：语音档码率上限 + 高优先级，弱网下浏览器会优先保音频而不是排队。
+  async function tuneSender(current: RTCPeerConnection, sender?: RTCRtpSender | null) {
+    const target = sender || (current.getSenders?.() || []).find(item => item?.track?.kind === 'audio');
+    if (!target?.getParameters || !target?.setParameters) return;
+    try {
+      const params = target.getParameters();
+      if (!params) return;
+      if (!Array.isArray(params.encodings) || !params.encodings.length) params.encodings = [{} as RTCRtpEncodingParameters];
+      const encoding = params.encodings[0];
+      encoding.maxBitrate = CALL_MAX_AUDIO_BITRATE;
+      // dtx/priority 在不同内核上支持度不同，逐项赋值失败不影响其它项。
+      try { encoding.priority = 'high'; } catch { /* 忽略 */ }
+      try { (encoding as any).networkPriority = 'high'; } catch { /* 忽略 */ }
+      try { (encoding as any).dtx = 'disabled'; } catch { /* 忽略 */ }
+      await target.setParameters(params);
+      lastTuneAt = Date.now();
+    } catch { /* 老浏览器不支持 setParameters 时不阻断通话 */ }
+  }
+  // 接收侧：抖动缓冲目标值。太小在移动网络下会卡顿，太大延迟明显。
+  function tuneReceiver(receiver: RTCRtpReceiver | undefined) {
+    if (!receiver) return;
+    try { (receiver as any).jitterBufferTarget = CALL_JITTER_BUFFER_TARGET_MS; } catch { /* 忽略 */ }
+    // Safari 走的是秒为单位的 playoutDelayHint。
+    try { (receiver as any).playoutDelayHint = CALL_JITTER_BUFFER_TARGET_MS / 1000; } catch { /* 忽略 */ }
+  }
+  function tunePeer(current: RTCPeerConnection, mode: 'sender' | 'receiver' | 'all' = 'all') {
+    if (mode !== 'receiver') for (const sender of current.getSenders?.() || []) void tuneSender(current, sender);
+    if (mode !== 'sender') for (const receiver of current.getReceivers?.() || []) tuneReceiver(receiver);
   }
   // 换一条新采集的轨道挂到现有 sender 上：不重建连接、不重新协商，
   // 用户完全无感，这是"麦克风突然没声"能自愈的关键。
@@ -344,6 +464,7 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
         else current.addTrack(track, media);
         stream?.getAudioTracks?.().forEach(old => { if (old !== track) old.stop(); });
         stream = media;
+        void tuneSender(current, sender);
         stallSamples = 0; silentSamples = 0; zeroByteSamples = 0; lastSentBytes = 0;
         setMicIssue('');
       } catch (error) {
@@ -358,7 +479,7 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
   // 说明采集端没声音（设备被占用/音频会话被顶掉）。
   // 接收侧看门狗：连接上了但 inbound-rtp 一直是 0，说明对方的声音根本没到本机。
   // 只看 connectionState 是看不出来的（它只代表 ICE/DTLS 通了），这正是
-  // "拨通了、对方在说话、自己一点声音都没有"的典型形态。
+  // "拨通了、对方在说话、自己一点声音都没有" 的典型形态。
   function trackInbound(received: number) {
     if (received > 0) {
       inboundSeen = true;
@@ -383,18 +504,30 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
       if (!current.getStats) return;
       report = await current.getStats();
     } catch { return; }
+    if (peer !== current) return;
     let bytes = 0;
     let received = 0;
     let level = 0;
     let hasLevel = false;
+    let loss = 0;
     report.forEach(entry => {
       const isAudio = entry.kind === 'audio' || entry.mediaType === 'audio';
       if (entry.type === 'outbound-rtp' && isAudio) bytes += Number(entry.bytesSent || 0);
-      if (entry.type === 'inbound-rtp' && isAudio) received += Number(entry.bytesReceived || 0);
+      if (entry.type === 'inbound-rtp' && isAudio) {
+        received += Number(entry.bytesReceived || 0);
+        loss += Number(entry.packetsLost || 0);
+      }
       if (entry.type === 'media-source' && isAudio && typeof entry.audioLevel === 'number') {
         level = Math.max(level, entry.audioLevel); hasLevel = true;
       }
     });
+    // 实际路由（P2P / TURN）只能从候选对上读，连上不等于直连。
+    const nextRoute = selectedRoute(report);
+    if (nextRoute && nextRoute !== route) { route = nextRoute; change(); }
+    // 丢包持续偏高时降低发送码率，宁可音质略降也不要卡成一串。
+    if (loss > 0 && Date.now() - lastTuneAt > 20_000) {
+      void tuneSender(current);
+    }
     // 接收与播放状态不依赖本地是否静音，必须在 muted 早退之前处理。
     trackInbound(received);
     syncPlayback();
@@ -433,28 +566,76 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     if (!current.getStats) return;
     statsTimer = setInterval(() => { void sampleStats(current); }, MIC_WATCH_INTERVAL_MS);
   }
+  // 连接窗口：直连优先，窗口用完自动降级中继，而不是把已拨通的电话挂掉。
   function connectionTimeout() {
     clearTimeout(fallbackTimer);
+    if (!call) return;
+    const relay = normalizeCallMode(call.mode) === 'relay';
+    const wait = relay ? CALL_RELAY_CONNECT_TIMEOUT_MS
+      : timeoutStage === 0 ? CALL_DIRECT_CONNECT_TIMEOUT_MS : CALL_CONNECT_TIMEOUT_MS;
     fallbackTimer = setTimeout(() => {
-      // 中继不通时没有 P2P 退路，直接报错让用户重试，比卡在"连接中"更诚实。
+      if (!call || peer?.connectionState === 'connected') return;
+      if (!relay && turnAvailable && timeoutStage === 0) {
+        timeoutStage = 1;
+        // 只有主叫发起降级：两边同时 restart 会让 revision 连跳两次，多一轮打断。
+        if (userId === call.callerId) {
+          call.mode = 'relay'; change();
+          void action('restart', { mode: 'relay' }).catch(error => void fail(error));
+        }
+        // 给对端足够的时间收到 negotiate 再重建，不要抢先挂断。
+        connectionTimeout();
+        return;
+      }
       void fail(new Error('call.connectionFailed'));
-    }, call?.mode === 'relay' ? CALL_RELAY_CONNECT_TIMEOUT_MS : CALL_CONNECT_TIMEOUT_MS);
+    }, wait);
+  }
+  // in-band ICE restart：在原 PeerConnection 上重新协商 ICE，媒体通道不拆，
+  // 声音最多顿几十毫秒。这是"移动网络下通话一卡就断"的关键修复点。
+  async function inbandRestart(): Promise<boolean> {
+    const current = peer;
+    if (!call || !current) return false;
+    // have-local-offer / have-remote-offer 期间再发 offer 会产生 glare，等对方回答即可。
+    if (current.signalingState && current.signalingState !== 'stable') return false;
+    if (!current.createOffer || !current.setLocalDescription) return false;
+    const epoch = generation;
+    try {
+      const offer = await current.createOffer({ iceRestart: true } as RTCOfferOptions);
+      if (peer !== current || epoch !== generation) return false;
+      const sdp = preferSpeechProfile(offer.sdp || '');
+      await current.setLocalDescription({ type: 'offer', sdp });
+      if (peer !== current) return false;
+      await action('offer', { revision, sdp });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  function hardRestart() {
+    if (!call) return;
+    restartCount += 1;
+    if (restartCount > MAX_RESTARTS) { void fail(new Error('call.connectionFailed')); return; }
+    void action('restart', { mode: normalizeCallMode(call.mode) }).catch(() => {});
   }
   function requestRestart() {
     if (!call) return;
     const now = Date.now();
     if (now - lastRestartAt < RESTART_COOLDOWN_MS) return;
     lastRestartAt = now;
-    restartCount += 1;
-    if (restartCount > MAX_RESTARTS) { void fail(new Error('call.connectionFailed')); return; }
-    void action('restart', { mode: normalizeCallMode(call.mode) }).catch(() => {});
+    // 先试无损的 in-band restart，连续失败才升级为完整重协商（会短暂断音）。
+    if (inbandCount < CALL_INBAND_RESTART_LIMIT) {
+      inbandCount += 1;
+      void inbandRestart().then(ok => { if (!ok) hardRestart(); });
+      return;
+    }
+    hardRestart();
   }
   // disconnected 常是短暂抖动，WebRTC 自己会恢复；给它一个短窗口，
-  // 仍然不通就立刻重协商，而不是干等整个连接超时。
+  // 仍然不通就立刻在原连接上做 ICE restart，而不是干等整个连接超时。
   function scheduleRecover(current: RTCPeerConnection, delay: number) {
     clearTimeout(recoverTimer);
     recoverTimer = setTimeout(() => {
-      if (peer !== current || current.connectionState === 'connected') return;
+      if (peer !== current) return;
+      if (current.connectionState === 'connected') return;
       requestRestart();
     }, delay);
   }
@@ -482,12 +663,14 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     call.callerClient = event.callerClient;
     call.calleeClient = event.calleeClient;
     phase = 'connecting'; route = ''; change();
-    // 新一轮协商等于新连接，允许重新尝试麦克风自愈。
+    // 新一轮协商等于新连接，允许重新尝试麦克风自愈与 in-band 重连次数。
     repairCount = 0;
+    inbandCount = 0;
+    timeoutStage = 0;
     inboundSeen = false;
     rxSamples = 0;
     clearTimeout(ringTimer);
-    // 固定 TURN：不保留 STUN/P2P 分支。服务端接听时已随 negotiate 下发凭据，
+    // 服务端在接听时已随 negotiate 下发 ICE 配置（STUN + TURN）。
     // 只有旧服务端才需要再走一次 /ice 兜底。
     let iceServers = event.iceServers;
     if (!iceServers) {
@@ -501,12 +684,16 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
       }
     }
     if (epoch !== generation || event.revision !== revision) return;
+    const relayOnly = normalizeCallMode(call.mode) === 'relay';
     const current = createPeer({
       iceServers,
-      // 只收集中继候选：少了主机/反射候选的探测，候选数量从十几条降到 1-2 条。
-      iceTransportPolicy: 'relay',
+      // 直连优先：主机/反射/中继候选一起收，浏览器自己挑最优路径。
+      // 只有显式选了"中继"才限制成 relay，用来兜对称 NAT / 封 UDP 的网络。
+      iceTransportPolicy: relayOnly ? 'relay' : 'all',
       bundlePolicy: 'max-bundle',
       rtcpMuxPolicy: 'require',
+      // 预生成候选池，接听瞬间就能用，少一次 gathering 的 0.3-1s。
+      iceCandidatePoolSize: relayOnly ? 0 : 4,
     });
     peer = current;
     let track = localAudioTrack();
@@ -525,13 +712,19 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
         current.addTrack(track, stream);
       }
     }
+    tunePeer(current);
     attachRemote();
     current.onicecandidate = e => {
       if (peer === current && e.candidate) queueCandidate(e.candidate.toJSON(), event.revision);
     };
+    // gathering 结束立刻把最后一批候选推出去，别等 15ms 定时器留下尾巴。
+    current.onicegatheringstatechange = () => {
+      if (peer === current && current.iceGatheringState === 'complete') flushCandidates(event.revision);
+    };
     current.ontrack = e => {
       if (peer !== current) return;
       remoteStream = e.streams[0] || new MediaStream([e.track]);
+      tuneReceiver(e.receiver);
       // 远端流一到就挂上播放器；attach 内部会重试并启动守护续播。
       remoteAudio.attach(remoteStream);
       // 开始放远端声音后立刻把会话拉回"边放边录"，否则麦克风会被顶成静音。
@@ -548,24 +741,38 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
         clearTimeout(recoverTimer);
         phase = 'connected';
         restartCount = 0;
+        inbandCount = 0;
         if (!connectedAt) connectedAt = Date.now();
-        route = 'TURN';
+        // 强制中继时一定是 TURN；直连模式先按中继标记，等 stats 读出候选对再纠正。
+        route = normalizeCallMode(call.mode) === 'relay' ? 'TURN' : '';
         if (micIssue === 'recovering') micIssue = '';
         reassertCallAudioSession();
         change();
         startWatchdog(current);
         remoteAudio.ensurePlaying();
-        setTimeout(() => { if (peer === current) syncPlayback(); }, 400);
+        setTimeout(() => { if (peer === current) { syncPlayback(); void sampleStats(current); } }, 300);
       } else if (current.connectionState === 'failed') {
-        phase = 'connecting'; change(); scheduleRecover(current, 0);
+        // failed 已经无法自愈，必须重新协商。
+        if (phase !== 'connecting') { phase = 'connecting'; change(); }
+        scheduleRecover(current, 0);
       } else if (current.connectionState === 'disconnected') {
-        phase = 'connecting'; change(); scheduleRecover(current, CALL_ICE_RESTART_DELAY_MS);
+        // 关键：disconnected 时不要改 phase。移动网络一秒的抖动很常见，
+        // 一抖就显示"连接中"会让用户以为断了，实际上声音还在。
+        scheduleRecover(current, CALL_ICE_RESTART_DELAY_MS);
       }
+    };
+    // 部分浏览器 ICE 状态比连接状态更早给出失败信号，两个都监听。
+    current.oniceconnectionstatechange = () => {
+      if (peer !== current) return;
+      if (current.iceConnectionState === 'failed') scheduleRecover(current, 0);
     };
     connectionTimeout();
     if (userId === call.callerId) {
-      await current.setLocalDescription(await current.createOffer());
-      if (peer === current) await action('offer', { revision, sdp: current.localDescription.sdp });
+      const offer = await current.createOffer();
+      if (peer !== current) return;
+      const sdp = preferSpeechProfile(offer.sdp || '');
+      await current.setLocalDescription({ type: 'offer', sdp });
+      if (peer === current) await action('offer', { revision, sdp });
     }
   }
   async function handleEvent(event: CallEvent) {
@@ -607,15 +814,21 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
       }
       return;
     }
-    await current.setRemoteDescription({ type: signal.type, sdp: signal.sdp });
+    // 双向 in-band restart 可能撞车（双方同时发 offer）。此时由本地让路：
+    // 回滚自己的本地 offer，应答对方的，避免协商死在 glare 上。
+    if (signal.type === 'offer' && (current.signalingState as string) === 'have-local-offer') {
+      try { await current.setLocalDescription({ type: 'rollback' } as RTCSessionDescriptionInit); } catch { /* 老内核不支持回滚，直接覆盖 */ }
+    }
+    await current.setRemoteDescription({ type: signal.type, sdp: preferSpeechProfile(signal.sdp || '') });
     if (peer !== current) return;
     for (const candidate of candidates) await current.addIceCandidate(candidate);
     candidates = [];
     if (signal.type === 'offer') {
       const answer = await current.createAnswer();
       if (peer !== current) return;
-      await current.setLocalDescription(answer);
-      if (peer === current) await action('answer', { revision, sdp: current.localDescription.sdp });
+      const sdp = preferSpeechProfile(answer.sdp || '');
+      await current.setLocalDescription({ type: 'answer', sdp });
+      if (peer === current) await action('answer', { revision, sdp });
     }
   }
   function receive(event: CallEvent) {
@@ -628,27 +841,29 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     });
     return eventQueue;
   }
-  // 已固定 TURN，这个方法保留为"手动重连"：同模式 restart 即 ICE restart。
+  // 手动切连接方式：切中继用于"直连被网络策略封掉"的场景。
   async function switchMode(mode: CallMode) {
     if (!call || !['connecting', 'connected'].includes(phase)) return;
     const forced = normalizeCallMode(mode);
-    if (!turnAvailable) { onError(new Error('call.turnUnavailable')); return; }
+    if (forced === 'relay' && !turnAvailable) { onError(new Error('call.turnUnavailable')); return; }
     clearTimeout(fallbackTimer);
     await action('restart', { mode: forced }).catch(fail);
   }
   // Inbox WebSocket 重连后调用：手机切后台/锁屏会静默断开 WS，
   // 期间错过的信令不会补发，这里主动把媒体通道拉回来。
   function recover() {
-    if (!call) return;
-    if (peer && peer.connectionState !== 'connected' && ['connecting', 'connected'].includes(phase)) {
+    if (!call || !peer) return;
+    if (!['connecting', 'connected'].includes(phase)) return;
+    const state = (peer.connectionState || '') as string;
+    if (state && state !== 'connected' && state !== 'connecting') {
       requestRestart();
       return;
     }
-    if (phase === 'connected' && peer) {
-      remoteAudio.ensurePlaying();
-      syncPlayback();
-      void sampleStats(peer);
-    }
+    remoteAudio.ensurePlaying();
+    syncPlayback();
+    void sampleStats(peer);
+    // 连着但一直没有入站 RTP（切后台被系统掐流）也补一次无损重连。
+    if (phase === 'connected' && rxIssue === 'silent') requestRestart();
   }
   function toggleMute() {
     muted = !muted;
@@ -664,5 +879,16 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     syncPlayback();
     if (needsPlay) remoteAudio.expose();
   }
+  // 网络切换（Wi-Fi ↔ 蜂窝、断网恢复）时立刻重建媒体路径，
+  // 不等浏览器把旧候选耗到超时——那通常要 10-30 秒，用户早就以为掉线了。
+  function onNetworkChange() {
+    if (!call || !peer) return;
+    if (!['connecting', 'connected'].includes(phase)) return;
+    if (peer.connectionState === 'connected') { void sampleStats(peer); return; }
+    requestRestart();
+  }
+  const network = (globalThis.navigator as any)?.connection;
+  try { network?.addEventListener?.('change', onNetworkChange); } catch { /* 忽略 */ }
+  try { globalThis.addEventListener?.('online', onNetworkChange); } catch { /* 忽略 */ }
   return { start, accept, hangup, switchMode, receive, recover, toggleMute, play, reset };
 }

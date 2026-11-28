@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import initSqlJs from 'sql.js';
 import { createD1Adapter } from './support/d1.js';
 import { authorizeVoiceCall } from '../worker/src/calls/access.ts';
-import { generateCallIceServers } from '../worker/src/calls/turn.ts';
+import { generateCallIceServers, callIceServers } from '../worker/src/calls/turn.ts';
 import { callExpired, nextCallState } from '../worker/src/calls/state.ts';
 import { handleCallLease } from '../worker/src/calls/lease.ts';
 import { createVoiceCallClient } from '../frontend/src/calls/client.ts';
@@ -21,10 +21,11 @@ const start = { type: 'start', callId, clientId: callerClient, mode: 'auto' };
 const ringing = () => nextCallState(null, start, 1, 2, 4, 100);
 const accepted = () => nextCallState(ringing(), { type: 'accept', callId, clientId: calleeClient, mode: 'auto' }, 2, 1, 4, 200);
 
-test('calls are forced to TURN relay and only the callee can accept once', () => {
-  // 旧客户端仍可能传 auto，服务端必须归一成 relay。
-  assert.equal(ringing().mode, 'relay');
-  assert.equal(accepted().mode, 'relay');
+test('calls default to direct P2P and only the callee can accept once', () => {
+  // 默认直连（auto）；显式 relay 仍然保留给需要强制中继的网络。
+  assert.equal(ringing().mode, 'auto');
+  assert.equal(accepted().mode, 'auto');
+  assert.equal(nextCallState(null, { ...start, mode: 'relay' }, 1, 2, 4, 100).mode, 'relay');
   assert.equal(accepted().calleeClient, calleeClient);
   assert.equal(accepted().revision, 1);
   assert.throws(() => nextCallState(ringing(), { type: 'accept', callId, clientId: callerClient, mode: 'auto' }, 1, 2, 4, 200), /处理/);
@@ -37,10 +38,13 @@ test('busy calls, outsiders, and other tabs cannot take over a call', () => {
   assert.throws(() => nextCallState(accepted(), { type: 'hangup', callId, clientId: callerClient }, 2, 1, 4, 200), /其他窗口/);
 });
 
-test('only caller sends offers, only callee sends answers, and old revisions are refused', () => {
+test('either side may renegotiate in-band, and old revisions are refused', () => {
   const offer = { type: 'offer', callId, clientId: callerClient, revision: 1, sdp: 'v=0\r\n' };
   assert.equal(nextCallState(accepted(), offer, 1, 2, 4, 200).revision, 1);
-  assert.throws(() => nextCallState(accepted(), { ...offer, clientId: calleeClient }, 2, 1, 4, 200), /信令/);
+  // in-band ICE restart 由检测到问题的一方发起，接听方也可能是 offer 方；
+  // 身份仍由 clientId 绑定，别人的窗口发不进来。
+  assert.equal(nextCallState(accepted(), { ...offer, clientId: calleeClient }, 2, 1, 4, 200).revision, 1);
+  assert.throws(() => nextCallState(accepted(), { ...offer, clientId: '00000000-0000-0000-0000-000000000009' }, 1, 2, 4, 200), /其他窗口/);
   assert.throws(() => nextCallState(accepted(), { ...offer, revision: 0 }, 1, 2, 4, 200), /更新/);
   assert.throws(() => nextCallState(accepted(), { ...offer, sdp: 'bad' }, 1, 2, 4, 200), /信令/);
 });
@@ -82,10 +86,23 @@ test('TURN keys stay server-side and issued credentials exclude browser-blocked 
   });
   assert.equal(request.options.headers.Authorization, 'Bearer secret');
   assert.equal(JSON.parse(request.options.body).ttl, 3600);
-  assert.equal(result.iceServers[0].urls.length, 1);
+  // STUN 一起下发，直连才有候选可用；TURN 仍过滤掉浏览器拦截的 53 端口。
+  assert.ok(result.iceServers.some(server => [].concat(server.urls).some(url => /^stun:/.test(url))), '下发 STUN 以便直连');
+  const relay = result.iceServers.filter(server => [].concat(server.urls).some(url => /^turns?:/.test(url)));
+  assert.equal(relay.length, 1);
+  assert.equal(relay[0].urls.length, 1);
   assert.equal(JSON.stringify(result).includes('secret'), false);
   await assert.rejects(generateCallIceServers({}), /尚未配置/);
   await assert.rejects(generateCallIceServers({ EDGECHAT_TURN_KEY_ID: 'k', EDGECHAT_TURN_API_TOKEN: 's' }, async () => Response.json({ error: 'internal secret' }, { status: 500 })), /暂时不可用/);
+});
+
+test('a missing or broken TURN provider degrades to STUN-only instead of blocking calls', async () => {
+  const plain = await callIceServers({});
+  assert.equal(plain.turnAvailable, false);
+  assert.ok(plain.iceServers.every(server => [].concat(server.urls).every(url => /^stun:/.test(url))));
+  const broken = await callIceServers({ EDGECHAT_TURN_KEY_ID: 'k', EDGECHAT_TURN_API_TOKEN: 's' }, async () => Response.json({ error: 'boom' }, { status: 500 }));
+  assert.equal(broken.turnAvailable, false);
+  assert.ok(broken.iceServers.length > 0, '至少还有 STUN，直连通话照常进行');
 });
 
 test('call authorization excludes groups, nonparticipants, disabled peers, and either block direction', async () => {
@@ -122,6 +139,11 @@ test('per-user leases refuse concurrent calls and stale releases cannot clear th
   assert.equal(entries.has('callLease'), false);
 });
 
+// 真实形态的音频 SDP：带 opus，用来验证语音档参数被写进协商结果。
+const AUDIO_SDP = ['v=0', 'o=- 1 1 IN IP4 127.0.0.1', 's=-', 't=0 0',
+  'm=audio 9 UDP/TLS/RTP/SAVPF 111', 'a=rtpmap:111 opus/48000/2',
+  'a=fmtp:111 minptime=10;useinbandfec=1'].join('\r\n');
+
 function clientHarness(options = {}) {
   const states = [];
   const actions = [];
@@ -131,14 +153,21 @@ function clientHarness(options = {}) {
   const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
   const api = { callConfig: async () => ({ turnAvailable: true }), callIce: async () => ({ iceServers: [{ urls: 'turn:relay' }] }), callAction: async (_id, body) => { actions.push(body); } };
   const createPeer = config => {
-    const peer = { config, connectionState: 'new', remoteDescription: null, bytes: 100, received: 100, senders: [],
+    const peer = { config, connectionState: 'new', iceConnectionState: 'new', signalingState: 'stable',
+      iceGatheringState: 'new', remoteDescription: null, bytes: 100, received: 100, senders: [], receivers: [],
       addTrack(track) { this.senders.push({ track, replaced: null, async replaceTrack(next) { this.track = next; this.replaced = next; } }); },
       getSenders() { return this.senders; },
+      getReceivers() { return this.receivers; },
       getStats: async () => new Map([
         ['out', { type: 'outbound-rtp', kind: 'audio', bytesSent: peer.bytes }],
         ['in', { type: 'inbound-rtp', kind: 'audio', bytesReceived: peer.received }],
       ]),
-      close() { this.closed = true; }, createOffer: async () => ({ type: 'offer', sdp: 'v=0' }), createAnswer: async () => ({ type: 'answer', sdp: 'v=0' }), async setLocalDescription(value) { this.localDescription = value; }, async setRemoteDescription(value) { this.remoteDescription = value; }, addIceCandidate: async () => {} };
+      close() { this.closed = true; },
+      createOffer: async () => ({ type: 'offer', sdp: AUDIO_SDP }),
+      createAnswer: async () => ({ type: 'answer', sdp: AUDIO_SDP }),
+      async setLocalDescription(value) { this.localDescription = value; },
+      async setRemoteDescription(value) { this.remoteDescription = value; },
+      addIceCandidate: async () => {} };
     peers.push(peer); return peer;
   };
   const client = createVoiceCallClient({ api, userId: 1, clientId: callerClient, getMedia: async () => stream, createPeer, onChange: value => states.push(value), onError: error => errors.push(error), ...options });
@@ -146,21 +175,26 @@ function clientHarness(options = {}) {
 }
 const room = { id: 4, kind: 'dm', name: 'Bob', otherUser: { id: 2 } };
 
-test('browser client always negotiates TURN relay and releases the microphone on hangup', async () => {
+test('browser client prefers direct P2P, tunes audio, and releases the microphone on hangup', async () => {
   const h = clientHarness();
   try {
     await h.client.start(room, 'auto');
     const current = h.states.at(-1).call;
-    assert.equal(current.mode, 'relay', '客户端也把 auto 归一成 relay');
+    assert.equal(current.mode, 'auto', '默认直连，不再强制中继');
     const event = { ...current, type: 'call_negotiate', callerClient, calleeClient, revision: 1, mode: 'auto' };
     await h.client.receive(event);
     const startAction = h.actions.find(item => item.type === 'start');
-    assert.equal(startAction.mode, 'relay');
-    assert.equal(h.peers[0].config.iceTransportPolicy, 'relay');
-    assert.equal(h.peers[0].config.iceServers.every(server => String(server.urls).startsWith('turn:')), true);
+    assert.equal(startAction.mode, 'auto');
+    assert.equal(h.peers[0].config.iceTransportPolicy, 'all', '主机/反射/中继候选一起收，由 ICE 自己挑最优路径');
+    assert.equal(h.peers[0].config.iceCandidatePoolSize, 4, '预生成候选池，接听即可用');
     assert.equal(h.peers[0].config.bundlePolicy, 'max-bundle');
+    // 首轮 offer 已经带上语音档 opus 参数。
+    const offer = h.actions.find(item => item.type === 'offer');
+    assert.match(offer.sdp, /useinbandfec=1/);
+    assert.match(offer.sdp, /usedtx=0/);
+    assert.match(offer.sdp, /ptime:20/);
     h.peers[0].connectionState = 'connected'; h.peers[0].onconnectionstatechange();
-    assert.equal(h.states.at(-1).route, 'TURN');
+    assert.equal(h.states.at(-1).phase, 'connected');
     h.client.toggleMute(); assert.equal(h.track.enabled, false);
     await h.client.hangup();
     assert.equal(h.track.stopped, true);
@@ -190,16 +224,21 @@ test('incoming calls require acceptance, and another tab accepting dismisses the
   h.client.reset();
 });
 
-test('a failed relay connection triggers ICE restart immediately', async context => {
+test('a failed connection restarts ICE in-band without rebuilding the peer', async context => {
   context.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
   const h = clientHarness();
   try {
     await h.client.start(room, 'auto');
     await h.client.receive({ ...h.states.at(-1).call, type: 'call_negotiate', callerClient, calleeClient, revision: 1, mode: 'auto' });
-    h.peers[0].connectionState = 'failed'; h.peers[0].onconnectionstatechange();
+    const peer = h.peers[0];
+    peer.connectionState = 'failed'; peer.onconnectionstatechange();
     context.mock.timers.tick(0);
     await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
-    assert.ok(h.actions.some(action => action.type === 'restart' && action.mode === 'relay'));
+    const restart = h.actions.find(action => action.type === 'offer' && action.revision === 1);
+    assert.ok(restart, '在原连接上重新协商，而不是重建 PeerConnection');
+    assert.equal(h.peers.length, 1, 'PeerConnection 没有被重建，声音不会中断');
+    assert.equal(peer.closed, undefined, '旧连接保持存活');
+    assert.ok(h.actions.some(action => action.type === 'restart') === false, '首选无损路径，不直接走完整重协商');
   } finally { h.client.reset(); }
 });
 
@@ -327,7 +366,7 @@ test('a connected call that receives no RTP renegotiates and warns on the card',
       await new Promise(resolve => setImmediate(resolve));
     }
     assert.equal(h.states.at(-1).rxIssue, 'waiting', '8 秒收不到入站 RTP 时把状态交给通话卡片');
-    assert.ok(h.actions.some(item => item.type === 'restart'), '先重协商一次而不是干等');
+    assert.ok(h.actions.some(item => item.type === 'offer' && item.revision === 1), '先做一次无损重协商而不是干等');
 
     // 重新协商后数据仍然不来，升级成"建议挂断重拨"。
     peer.received = 0;

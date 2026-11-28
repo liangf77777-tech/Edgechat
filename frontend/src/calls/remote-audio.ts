@@ -216,6 +216,25 @@ export function createRemoteAudio({ createAudio = defaultAudio }: { createAudio?
 		};
 	}
 
+	/**
+	 * 断开当前远端流但保留播放器与播放许可。
+	 * reset() 用它：如果这里把元素销毁，同一页面里的第二通电话会没有远端声音
+	 * （播放许可也没了，安卓还会直接拒播）。
+	 */
+	function detach(): void {
+		stream = null;
+		stopGuard();
+		const target = element;
+		if (!target) return;
+		try {
+			target.loop = false;
+			target.pause?.();
+			target.srcObject = null;
+			target.removeAttribute?.('src');
+			target.load?.();
+		} catch { /* 忽略 */ }
+	}
+
 	function dispose(): void {
 		disposed = true;
 		stopGuard();
@@ -237,7 +256,7 @@ export function createRemoteAudio({ createAudio = defaultAudio }: { createAudio?
 		failures = 0;
 	}
 
-	return { unlock, attach, ensurePlaying, expose, status, dispose };
+	return { unlock, attach, ensurePlaying, expose, status, detach, dispose };
 }
 
 export type RemoteAudio = ReturnType<typeof createRemoteAudio>;

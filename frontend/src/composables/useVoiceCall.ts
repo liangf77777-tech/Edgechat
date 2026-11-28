@@ -15,8 +15,9 @@ import {
 import { enterCallAudioSession } from '../calls/audio-session.ts';
 
 export function useVoiceCall({ userId, error, notifyIncoming, shouldRing }) {
-  // 通话固定 TURN，保留这个 ref 只是为了兼容 changeMode 的签名。
-  const preferredMode = ref<CallMode>('relay');
+  // 默认直连（P2P）：延迟最低、不占中继带宽，抖一下也能原地重连；
+  // 直连在 5 秒内没通会自动降级到中继，用户不需要手动选。
+  const preferredMode = ref<CallMode>('auto');
   const state = shallowRef<CallSnapshot>({ call: null, phase: 'idle', muted: false, route: '', needsPlay: false, duration: 0, micIssue: '', rxIssue: '' });
   const mode = computed(() => state.value.call && ['connecting', 'connected'].includes(state.value.phase)
     ? state.value.call.mode : preferredMode.value);

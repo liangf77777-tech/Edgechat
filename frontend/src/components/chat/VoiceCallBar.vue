@@ -43,6 +43,15 @@ const rxHint = computed(() => {
   if (issue === 'silent') return t('call.rxSilent');
   return '';
 });
+
+// 连接路径用真实协商结果标注：P2P = 直连，TURN = 中继兜底。
+// 直连时延迟更低、抖动更少，用户看到也能判断网络质量。
+const linkLabel = computed(() => {
+  const route = props.state.route;
+  if (route === 'P2P') return t('call.p2p');
+  if (route === 'TURN') return t('call.relay');
+  return t('call.directPreferred');
+});
 </script>
 
 <template>
@@ -64,8 +73,10 @@ const rxHint = computed(() => {
         {{ statusText }}<template v-if="state.phase === 'connected'"> · {{ duration(state.duration) }}</template>
       </span>
       <span class="voice-call-bar__meta">
-        <span class="voice-call-bar__pill">{{ t('call.turnOnly') }}</span>
-        <span v-if="state.phase === 'connected' && state.route" class="voice-call-bar__pill voice-call-bar__pill--live">{{ state.route }}</span>
+        <span
+          class="voice-call-bar__pill"
+          :class="{ 'voice-call-bar__pill--live': state.phase === 'connected' && state.route === 'P2P' }"
+        >{{ linkLabel }}</span>
         <span v-if="state.muted" class="voice-call-bar__pill voice-call-bar__pill--muted">{{ t('call.muted') }}</span>
         <span
           v-if="state.micIssue && ['connecting', 'connected'].includes(state.phase)"

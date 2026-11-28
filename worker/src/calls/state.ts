@@ -38,13 +38,15 @@ export function nextCallState(call: CallState | null, action: CallAction, userId
   if (call.phase !== 'accepted') throw new ApiError('通话尚未接听', 409);
   if (action.type === 'restart') {
     if (!validCallMode(action.mode)) throw new ApiError('无效的连接方式', 400);
-    // 同模式也推进 revision：这就是 ICE restart，用来把 failed/disconnected 的连接拉回来。
-    // 模式固定为 relay，旧客户端传 auto 也按中继处理。
+    // 完整重协商（= 重建 peer）只作为最后的硬兜底：切换直连/中继、或 in-band
+    // ICE restart 连续失败时才走这里。日常抖动由客户端在原连接上做 ICE restart，
+    // 不经过服务端 revision，用户听不到断线。
     return { ...call, mode: normalizeCallMode(action.mode), revision: call.revision + 1 };
   }
   if (!['offer', 'answer', 'ice'].includes(action.type)) throw new ApiError('无效的通话请求', 400);
   if (action.revision !== call.revision) throw new ApiError('通话协商已更新', 409);
-  if ((action.type === 'offer' && !caller) || (action.type === 'answer' && caller)) throw new ApiError('无效的通话信令', 403);
+  // 不再限制"只有主叫发 offer"：in-band ICE restart 由检测到问题的一方发起，
+  // 双方都可能是 offer 方。身份已由上一行的 clientId 校验保证。
   if (action.type === 'ice') {
     // 兼容单条与批量：批量是默认路径，单条保留给旧客户端。
     const batch = Array.isArray(action.candidates)
