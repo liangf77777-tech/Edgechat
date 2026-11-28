@@ -131,7 +131,11 @@ function clientHarness(options = {}) {
   const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
   const api = { callConfig: async () => ({ turnAvailable: true }), callIce: async () => ({ iceServers: [{ urls: 'turn:relay' }] }), callAction: async (_id, body) => { actions.push(body); } };
   const createPeer = config => {
-    const peer = { config, connectionState: 'new', remoteDescription: null, addTrack() {}, close() { this.closed = true; }, createOffer: async () => ({ type: 'offer', sdp: 'v=0' }), createAnswer: async () => ({ type: 'answer', sdp: 'v=0' }), async setLocalDescription(value) { this.localDescription = value; }, async setRemoteDescription(value) { this.remoteDescription = value; }, addIceCandidate: async () => {} };
+    const peer = { config, connectionState: 'new', remoteDescription: null, bytes: 100, senders: [],
+      addTrack(track) { this.senders.push({ track, replaced: null, async replaceTrack(next) { this.track = next; this.replaced = next; } }); },
+      getSenders() { return this.senders; },
+      getStats: async () => new Map([['out', { type: 'outbound-rtp', kind: 'audio', bytesSent: peer.bytes }]]),
+      close() { this.closed = true; }, createOffer: async () => ({ type: 'offer', sdp: 'v=0' }), createAnswer: async () => ({ type: 'answer', sdp: 'v=0' }), async setLocalDescription(value) { this.localDescription = value; }, async setRemoteDescription(value) { this.remoteDescription = value; }, addIceCandidate: async () => {} };
     peers.push(peer); return peer;
   };
   const client = createVoiceCallClient({ api, userId: 1, clientId: callerClient, getMedia: async () => stream, createPeer, onChange: value => states.push(value), onError: error => errors.push(error), ...options });
@@ -196,38 +200,84 @@ test('a failed relay connection triggers ICE restart immediately', async context
   } finally { h.client.reset(); }
 });
 
-test('ringback loops while calling, then chimes on connecting and connected', async () => {
-  const started = [];
-  class FakeAudioContext {
-    constructor() { this.state = 'suspended'; this.currentTime = 0; this.destination = {}; }
-    resume() { this.state = 'running'; return Promise.resolve(); }
-    close() { this.state = 'closed'; return Promise.resolve(); }
-    createOscillator() {
-      const oscillator = {
-        type: '', frequency: { value: 0 }, connect() {}, stop() {}, disconnect() {},
-        start() { started.push(this.frequency.value); },
-      };
-      return oscillator;
-    }
-    createGain() { return { gain: { setValueAtTime() {}, linearRampToValueAtTime() {} }, connect() {}, disconnect() {} }; }
-  }
-  const original = globalThis.AudioContext;
-  globalThis.AudioContext = FakeAudioContext;
+test('ringback is synthesized into <audio> clips so WebAudio cannot hijack the call audio session', async () => {
+  const created = [];
+  const tones = createCallTones({ createAudio: () => {
+    const element = {
+      src: '', loop: false, muted: false, paused: true, currentTime: 0, volume: 1, plays: 0,
+      setAttribute() {},
+      play() { this.paused = false; this.plays += 1; return Promise.resolve(); },
+      pause() { this.paused = true; },
+      remove() { this.removed = true; },
+    };
+    created.push(element);
+    return element;
+  } });
+  assert.equal(tones.unlock(true), true);
+  const ringback = created.find(element => element.loop);
+  assert.ok(ringback, '回铃音是循环播放的音频元素');
+  assert.match(ringback.src, /^blob:/, '提示音由本地合成的 WAV 驱动');
+  assert.equal(ringback.paused, false, '按下拨号立刻起回铃音');
+  tones.setPhase('connecting');
+  assert.equal(ringback.paused, true, '对方接听后停掉回铃音');
+  assert.ok(created.filter(element => !element.loop).some(element => element.plays > 0), '连接/接通阶段有提示音');
+  tones.setPhase('connected');
+  tones.stop();
+  assert.ok(created.every(element => element.paused), '挂断后所有提示音停止');
+  tones.close();
+  assert.ok(created.some(element => element.removed), '关闭时移除媒体元素');
+  const source = readFileSync(new URL('../frontend/src/calls/tones.ts', import.meta.url), 'utf8');
+  assert.doesNotMatch(source, /new AudioContext/, '提示音不再创建 AudioContext');
+});
+
+test('call audio session is locked to play-and-record while a call is live', async () => {
+  const session = { type: 'auto' };
+  Object.defineProperty(globalThis.navigator, 'audioSession', { value: session, configurable: true });
+  const h = clientHarness();
   try {
-    const tones = createCallTones();
-    assert.equal(tones.unlock(), true);
-    tones.setPhase('calling');
-    await new Promise(resolve => setTimeout(resolve, 0));
-    assert.ok(started.includes(450), '回铃音使用 450Hz 单音');
-    const beforeConnecting = started.length;
-    tones.setPhase('connecting');
-    await new Promise(resolve => setTimeout(resolve, 0));
-    assert.ok(started.slice(beforeConnecting).includes(620), '进入连接阶段有一声提示');
-    tones.setPhase('connected');
-    await new Promise(resolve => setTimeout(resolve, 0));
-    assert.ok(started.includes(660) && started.includes(880), '接通时两音上行提示');
-    tones.close();
-  } finally { globalThis.AudioContext = original; }
+    await h.client.start(room, 'relay');
+    // iOS 的 playback 会话会让麦克风变成静音，通话期间必须是 play-and-record。
+    assert.equal(session.type, 'play-and-record');
+    await h.client.receive({ ...h.states.at(-1).call, type: 'call_negotiate', callerClient, calleeClient, revision: 1, mode: 'relay' });
+    assert.equal(h.peers[0].senders.length, 1, '建连时把本地麦克风挂上去');
+    await h.client.hangup();
+    assert.equal(session.type, 'auto', '挂断后把音频会话还给浏览器');
+  } finally {
+    delete globalThis.navigator.audioSession;
+    h.client.reset();
+  }
+});
+
+test('a stalled outbound audio track is replaced without renegotiating', async context => {
+  context.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  let acquired = 0;
+  const tracks = [];
+  const h = clientHarness({ getMedia: async () => {
+    acquired += 1;
+    const track = { kind: 'audio', readyState: 'live', enabled: true, stop() { this.stopped = true; } };
+    tracks.push(track);
+    return { getTracks: () => [track], getAudioTracks: () => [track] };
+  } });
+  try {
+    await h.client.start(room, 'relay');
+    await h.client.receive({ ...h.states.at(-1).call, type: 'call_negotiate', callerClient, calleeClient, revision: 1, mode: 'relay' });
+    const peer = h.peers[0];
+    peer.connectionState = 'connected';
+    peer.onconnectionstatechange();
+    // bytesSent 不再增长 = RTP 停了（安卓被系统掐麦、iOS 会话被顶掉都是这个表现）。
+    for (let index = 0; index < 3; index += 1) {
+      context.mock.timers.tick(2000);
+      await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+    }
+    // 换轨道的链路有若干次 await，等它彻底落定再断言。
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(acquired, 2, '自动重新采集一次麦克风');
+    assert.equal(peer.senders[0].replaced, tracks[1], '换到现有 sender 上，不重新协商');
+    assert.equal(tracks[0].stopped, true, '旧轨道被释放');
+    assert.equal(tracks[1].enabled, true);
+    const restarts = h.actions.filter(item => item.type === 'restart');
+    assert.equal(restarts.length, 0, '自愈过程不打断通话');
+  } finally { h.client.reset(); }
 });
 
 test('first ICE candidate is sent immediately, the rest are batched', async () => {

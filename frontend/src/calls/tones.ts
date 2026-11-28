@@ -1,99 +1,140 @@
 // 主叫侧的等待/接通提示音。
-// 与 ringer.ts 分工：ringer 是"别人打给我"的来电铃声，这里是我在等对方接听、
-// 以及刚接通时的反馈音。两者都用 WebAudio 合成，不依赖任何音频文件。
-const RINGBACK_TONE_HZ = 450; // 国内回铃音标准单音，一听就知道在等接听
-const RINGBACK_ON_MS = 1_000;
-const RINGBACK_CYCLE_MS = 4_000;
+//
+// 不使用 WebAudio：iOS Safari 在手势里先 resume 一个 AudioContext，会把音频会话
+// 切成 playback，随后采到的麦克风就是静音（能听到对方、对方听不到我）。
+// 改成 <audio> 播放本地合成的 WAV，既没有这个副作用，也不抢通话的音频路由。
+import { mountAudioPlayer, toneUrl, type ToneSegment } from './wav.ts';
 
-export function createCallTones() {
-  let context: AudioContext | null = null;
-  let timer: ReturnType<typeof setInterval> | undefined;
-  let current = 'idle';
+const RINGBACK_CYCLE_MS = 4000; // 1s 响 + 3s 静，循环
+const RINGBACK_ON_MS = 1000;
+const RINGBACK_HZ = 450; // 国内回铃音标准单音
 
-  function ensureContext() {
-    if (context) return context;
-    const Ctor = globalThis.AudioContext || (globalThis as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!Ctor) return null;
-    try { context = new Ctor(); } catch { return null; }
-    return context;
-  }
+const SPECS = {
+	ringback: { segments: [{ frequencies: [RINGBACK_HZ], ms: RINGBACK_ON_MS }], totalMs: RINGBACK_CYCLE_MS, loop: true },
+	connecting: { segments: [{ frequencies: [620], ms: 90 }], totalMs: 120, loop: false },
+	connected: { segments: [{ frequencies: [660], ms: 120 }, { frequencies: [880], ms: 160 }], totalMs: 320, loop: false },
+} satisfies Record<string, { segments: ToneSegment[]; totalMs: number; loop: boolean }>;
 
-  // 浏览器要求音频上下文在用户手势里创建/恢复，所以公开一个只做解锁的入口，
-  // 由"拨打/接听"按钮的点击同步调用。
-  function unlock() {
-    const ctx = ensureContext();
-    if (ctx && ctx.state !== 'running') void ctx.resume().catch(() => {});
-    return Boolean(ctx);
-  }
+type ToneKind = keyof typeof SPECS;
 
-  function tone(ctx: AudioContext, frequencies: number[], startMs: number, durationMs: number, peak = 0.05) {
-    const begin = ctx.currentTime + startMs / 1000;
-    const end = begin + durationMs / 1000;
-    const gain = ctx.createGain();
-    gain.gain.setValueAtTime(0, begin);
-    gain.gain.linearRampToValueAtTime(peak, begin + 0.02);
-    gain.gain.setValueAtTime(peak, Math.max(begin + 0.02, end - 0.06));
-    gain.gain.linearRampToValueAtTime(0, end);
-    gain.connect(ctx.destination);
-    for (const frequency of frequencies) {
-      const oscillator = ctx.createOscillator();
-      oscillator.type = 'sine';
-      oscillator.frequency.value = frequency;
-      oscillator.connect(gain);
-      oscillator.start(begin);
-      oscillator.stop(end);
-      oscillator.onended = () => oscillator.disconnect();
-    }
-    setTimeout(() => gain.disconnect(), Math.max(0, (end - ctx.currentTime) * 1000) + 200);
-  }
+export function createCallTones({ createAudio = mountAudioPlayer }: { createAudio?: () => HTMLAudioElement | null } = {}) {
+	const elements: Partial<Record<ToneKind, HTMLAudioElement>> = {};
+	const urls: string[] = [];
+	let current = 'idle';
 
-  function ringbackTick() {
-    const ctx = ensureContext();
-    if (!ctx || ctx.state !== 'running') return;
-    tone(ctx, [RINGBACK_TONE_HZ], 0, RINGBACK_ON_MS, 0.05);
-  }
+	function build(kind: ToneKind): HTMLAudioElement | null {
+		const existing = elements[kind];
+		if (existing) return existing;
+		const url = toneUrl(SPECS[kind].segments, SPECS[kind].totalMs);
+		if (!url) return null;
+		let element: HTMLAudioElement | null = null;
+		try {
+			element = createAudio();
+		} catch {
+			element = null;
+		}
+		if (!element) {
+			URL.revokeObjectURL?.(url);
+			return null;
+		}
+		try {
+			element.src = url;
+			element.loop = SPECS[kind].loop;
+			element.preload = 'auto';
+			element.volume = 1;
+		} catch {
+			return null;
+		}
+		urls.push(url);
+		elements[kind] = element;
+		return element;
+	}
 
-  function stop() {
-    clearInterval(timer);
-    timer = undefined;
-    current = 'idle';
-  }
+	function play(kind: ToneKind) {
+		const element = build(kind);
+		if (!element) return;
+		try {
+			element.currentTime = 0;
+			const pending = element.play?.();
+			if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+		} catch {
+			// 自动播放被拦截时通话本身不受影响，静音即可。
+		}
+	}
 
-  // 按通话阶段切换提示音：calling 循环回铃，connecting 一声提示，connected 上滑两音。
-  function setPhase(phase: string) {
-    if (phase === current) return;
-    const ctx = ensureContext();
-    if (phase === 'calling') {
-      stop();
-      current = 'calling';
-      if (!ctx) return;
-      void ctx.resume().then(ringbackTick).catch(() => {});
-      timer = setInterval(ringbackTick, RINGBACK_CYCLE_MS);
-      return;
-    }
-    if (phase === 'connecting') {
-      stop();
-      current = 'connecting';
-      if (ctx && ctx.state === 'running') tone(ctx, [620], 0, 90, 0.035);
-      return;
-    }
-    if (phase === 'connected') {
-      stop();
-      current = 'connected';
-      if (ctx && ctx.state === 'running') {
-        tone(ctx, [660], 0, 120, 0.035);
-        tone(ctx, [880], 130, 160, 0.03);
-      }
-      return;
-    }
-    stop();
-  }
+	function pause(kind: ToneKind) {
+		const element = elements[kind];
+		if (!element) return;
+		try {
+			element.pause?.();
+			element.currentTime = 0;
+		} catch {
+			// 忽略媒体元素状态异常。
+		}
+	}
 
-  function close() {
-    stop();
-    if (context) void context.close().catch(() => {});
-    context = null;
-  }
+	function stop() {
+		pause('ringback');
+		pause('connecting');
+		pause('connected');
+		current = 'idle';
+	}
 
-  return { unlock, setPhase, stop, close };
+	/**
+	 * 必须在"拨打/接听"按钮的点击里同步调用：元素在手势里创建，iOS 之后
+	 * 才允许它们按时序播放。withRingback 为主叫侧——点下去立刻起回铃音。
+	 */
+	function unlock(withRingback = false): boolean {
+		build('connecting');
+		build('connected');
+		const ringback = build('ringback');
+		if (withRingback) {
+			current = 'calling';
+			play('ringback');
+		}
+		return Boolean(ringback);
+	}
+
+	function setPhase(phase: string) {
+		if (phase === current) return;
+		// 授权麦克风期间保持回铃音：用户点下拨打就该听到"在拨"，不要中途断一下。
+		if (phase === 'permission') return;
+		const previous = current;
+		current = phase;
+		if (phase === 'calling') {
+			play('ringback');
+			return;
+		}
+		if (previous === 'calling') pause('ringback');
+		if (phase === 'connecting') play('connecting');
+		else if (phase === 'connected') play('connected');
+		else {
+			pause('connecting');
+			pause('connected');
+			pause('ringback');
+		}
+	}
+
+	function close() {
+		stop();
+		for (const kind of Object.keys(elements) as ToneKind[]) {
+			const element = elements[kind];
+			delete elements[kind];
+			try {
+				element?.pause?.();
+				element?.remove?.();
+			} catch {
+				// 忽略已脱离文档的元素。
+			}
+		}
+		for (const url of urls.splice(0)) {
+			try {
+				URL.revokeObjectURL?.(url);
+			} catch {
+				// 忽略。
+			}
+		}
+	}
+
+	return { unlock, setPhase, stop, close };
 }

@@ -1,48 +1,90 @@
-export function createCallRinger() {
-  let context: AudioContext | null = null;
-  let timer: ReturnType<typeof setInterval> | undefined;
-  const stopHooks: (() => void)[] = [];
-  function stop() {
-    for (const hook of stopHooks.splice(0)) hook();
-    clearInterval(timer);
-    timer = undefined;
-    // 来电震动只在支持 navigator.vibrate 的设备上生效（iOS Safari 会静默忽略）。
-    try { globalThis.navigator?.vibrate?.(0); } catch { /* 忽略不支持的环境 */ }
-    if (context) void context.close().catch(() => {});
-    context = null;
-  }
-  function start() {
-    if (context || !globalThis.AudioContext) return;
-    try { context = new AudioContext(); } catch { return; }
-    const current = context;
-    function ring() {
-      if (current.state !== 'running') return;
-      const gain = current.createGain();
-      gain.gain.setValueAtTime(0, current.currentTime);
-      gain.gain.linearRampToValueAtTime(0.035, current.currentTime + 0.04);
-      gain.gain.setValueAtTime(0.035, current.currentTime + 0.7);
-      gain.gain.linearRampToValueAtTime(0, current.currentTime + 0.8);
-      gain.connect(current.destination);
-      for (const frequency of [440, 480]) {
-        const oscillator = current.createOscillator();
-        oscillator.frequency.value = frequency;
-        oscillator.connect(gain);
-        oscillator.start();
-        oscillator.stop(current.currentTime + 0.85);
-        oscillator.onended = () => { oscillator.disconnect(); };
-      }
-      setTimeout(() => gain.disconnect(), 1000);
-    }
-    // 自动播放被浏览器阻止时保留可视来电，不能为了响铃索取麦克风权限。
-    void current.resume().then(ring).catch(() => {});
-    timer = setInterval(ring, 3000);
-    // 口袋里也能感知来电：600ms 震 / 400ms 停，与铃声同周期。
-    try { globalThis.navigator?.vibrate?.([600, 400, 600]); } catch { /* 忽略不支持的环境 */ }
-    const vibrateTimer = setInterval(() => {
-      try { globalThis.navigator?.vibrate?.([600, 400, 600]); } catch { /* 忽略 */ }
-    }, 3000);
-    const clearVibrate = () => clearInterval(vibrateTimer);
-    stopHooks.push(clearVibrate);
-  }
-  return { start, stop };
+// 来电铃声。
+// 同样不用 WebAudio：接听前先创建/恢复 AudioContext 会把 iOS 的音频会话钉在
+// playback，紧接着打开麦克风就变成单向通话。这里用本地合成的 WAV + <audio>。
+import { mountAudioPlayer, toneUrl } from './wav.ts';
+
+const RING_HZ = [440, 480];
+const RING_ON_MS = 800;
+const RING_CYCLE_MS = 3000;
+const VIBRATION = [600, 400, 600];
+
+export function createCallRinger({ createAudio = mountAudioPlayer }: { createAudio?: () => HTMLAudioElement | null } = {}) {
+	let element: HTMLAudioElement | null = null;
+	let url: string | null = null;
+	let vibrateTimer: ReturnType<typeof setInterval> | undefined;
+	let ringing = false;
+
+	function clearVibration() {
+		clearInterval(vibrateTimer);
+		vibrateTimer = undefined;
+		try {
+			globalThis.navigator?.vibrate?.(0);
+		} catch {
+			// iOS Safari 不支持震动，静默忽略。
+		}
+	}
+
+	function resumeVibration() {
+		clearVibration();
+		// 口袋里也能感知来电：600ms 震 / 400ms 停，与铃声同周期。
+		try {
+			globalThis.navigator?.vibrate?.(VIBRATION);
+		} catch {
+			// 忽略不支持的环境。
+		}
+		vibrateTimer = setInterval(() => {
+			try {
+				globalThis.navigator?.vibrate?.(VIBRATION);
+			} catch {
+				// 忽略。
+			}
+		}, RING_CYCLE_MS);
+	}
+
+	function stop() {
+		ringing = false;
+		clearVibration();
+		if (element) {
+			try {
+				element.pause();
+				element.remove?.();
+			} catch {
+				// 忽略已脱离文档的元素。
+			}
+		}
+		element = null;
+		if (url) {
+			try {
+				URL.revokeObjectURL?.(url);
+			} catch {
+				// 忽略。
+			}
+			url = null;
+		}
+	}
+
+	function start() {
+		if (ringing) return;
+		ringing = true;
+		resumeVibration();
+		if (!url) url = toneUrl([{ frequencies: RING_HZ, ms: RING_ON_MS }], RING_CYCLE_MS);
+		if (!url) return;
+		try {
+			if (!element) {
+				element = createAudio();
+				if (!element) return;
+				element.src = url;
+				element.loop = true;
+				element.preload = 'auto';
+				element.volume = 1;
+			}
+			element.currentTime = 0;
+			const pending = element.play?.();
+			if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+		} catch {
+			// 自动播放被拦截时仍有来电卡片和震动，不能为了响铃丢弃提示。
+		}
+	}
+
+	return { start, stop };
 }

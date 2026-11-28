@@ -13,6 +13,8 @@ export function useUnreadInbox({
 	// 停留在当前会话时的普通新消息：只给声音提示，不弹应用内卡片。
 	notifyActiveRoom = () => {},
 		onCallEvent = () => {},
+	// 断连期间的 call_* 事件不会补发；重连成功后让通话侧自行恢复媒体通道。
+	onRecover = () => {},
 	isPageActive = () =>
 		globalThis.document?.visibilityState === "visible" &&
 		globalThis.document.hasFocus(),
@@ -29,9 +31,11 @@ export function useUnreadInbox({
 		openConnection(_params, handlers) {
 			return openInboxConnection(handlers);
 		},
+		onRecover() {
+			onRecover();
+		},
 		onMessage(payload) {
-          if (payload.type === 'authorization_changed') {
-            globalThis.window?.dispatchEvent(new Event('authorization-changed'));
+          if (payload.type === 'authorization_changed') {            globalThis.window?.dispatchEvent(new Event('authorization-changed'));
             return;
           }
 				if (payload.type?.startsWith('call_')) {

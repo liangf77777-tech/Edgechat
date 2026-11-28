@@ -24,6 +24,16 @@ function duration(seconds: number) {
   const minutes = Math.floor(total / 60);
   return `${String(minutes).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`;
 }
+
+// 麦克风异常必须让用户看见：手机上最常见的是"接通了但对方听不到"，
+// 与其让双方互相怀疑，不如把采集状态直接摆在通话卡片上。
+const micHint = computed(() => {
+  const issue = props.state.micIssue;
+  if (issue === 'blocked') return t('call.micBlocked');
+  if (issue === 'silent') return t('call.micSilent');
+  if (issue === 'recovering') return t('call.micRecovering');
+  return '';
+});
 </script>
 
 <template>
@@ -48,7 +58,14 @@ function duration(seconds: number) {
         <span class="voice-call-bar__pill">{{ t('call.turnOnly') }}</span>
         <span v-if="state.phase === 'connected' && state.route" class="voice-call-bar__pill voice-call-bar__pill--live">{{ state.route }}</span>
         <span v-if="state.muted" class="voice-call-bar__pill voice-call-bar__pill--muted">{{ t('call.muted') }}</span>
+        <span
+          v-if="state.micIssue && ['connecting', 'connected'].includes(state.phase)"
+          class="voice-call-bar__pill voice-call-bar__pill--warn"
+          role="status"
+          :title="micHint"
+        >{{ t('call.micWarning') }}</span>
       </span>
+      <span v-if="micHint" class="voice-call-bar__hint">{{ micHint }}</span>
     </div>
 
     <div class="voice-call-bar__actions">
@@ -180,6 +197,17 @@ function duration(seconds: number) {
 
 .voice-call-bar__pill--live { color: var(--chat-online); background: color-mix(in oklab, var(--chat-online) 14%, var(--chat-paper)); }
 .voice-call-bar__pill--muted { color: var(--chat-danger); background: var(--chat-danger-soft); }
+.voice-call-bar__pill--warn { color: var(--chat-danger); background: var(--chat-danger-soft); }
+
+.voice-call-bar__hint {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--chat-danger);
+}
 
 .voice-call-bar__actions { display: flex; align-items: center; gap: 6px; }
 

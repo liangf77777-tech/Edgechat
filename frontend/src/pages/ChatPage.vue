@@ -208,7 +208,9 @@ const { connectUnreadInbox, disconnectUnreadInbox } = useUnreadInbox({
 	  notifyActiveRoom: (event) => {
 	    if (shouldNotifyRoom(event)) playMessageSound();
 	  },
-	  onCallEvent: voiceCall.receive
+	  onCallEvent: voiceCall.receive,
+	  // 手机切后台/锁屏会静默掐断 Inbox WebSocket，重连后把通话媒体通道一并拉回来。
+	  onRecover: () => voiceCall.recover()
 });
 
 const wsConnected = computed(() => wsStatus.value === 'open');
@@ -521,6 +523,8 @@ function resumeRealtime() {
   if (now - lastRealtimeResumeAt < 1500) return;
   lastRealtimeResumeAt = now;
   connectUnreadInbox();
+  // 回到前台时媒体通道可能已经被系统掐断（iOS 锁屏、安卓切后台），顺手恢复一次。
+  voiceCall.recover();
   if (activeRoom.value && !isContactsView.value) {
     connectSocket();
     void loadMessages();
@@ -546,7 +550,9 @@ function startPresenceHeartbeat() {
 }
 
 onMounted(() => {
-  window.addEventListener('pagehide', voiceCall.hangup);
+  // 只有真正卸载页面（刷新/关标签/跳转）才挂断。iOS 切后台、锁屏也会触发 pagehide，
+  // 直接绑 hangup 会让用户一锁屏就把自己的通话挂掉——这是手机端最容易踩的坑。
+  window.addEventListener('beforeunload', voiceCall.hangup);
   startViewportSync();
   window.addEventListener('focus', syncNotificationPermission);
   window.addEventListener('focus', resumeRealtime);
@@ -563,7 +569,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
-  window.removeEventListener('pagehide', voiceCall.hangup);
+  window.removeEventListener('beforeunload', voiceCall.hangup);
   void voiceCall.hangup();
   closeUserProfile();
   cancelMessageLongPress();

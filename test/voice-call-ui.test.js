@@ -26,11 +26,46 @@ test('ringback is wired to call phases and unlocked on the dial gesture', () => 
   const hook = read('frontend/src/composables/useVoiceCall.ts');
   assert.match(hook, /createCallTones/);
   assert.match(hook, /tones\.setPhase\(next\.phase\)/);
-  assert.match(hook, /tones\.unlock\(\)/);
+  assert.match(hook, /tones\.unlock\(true\)/);
+  assert.match(hook, /tones\.unlock\(false\)/);
   assert.match(hook, /tones\.stop\(\)/);
+  // 来电铃声的 AudioContext 必须先关掉再开麦克风，否则 iOS 会把会话钉在 playback。
+  assert.ok(hook.indexOf('ringer.stop()') < hook.indexOf('tones.unlock(true)'), 'start 先停铃声再解锁提示音');
+  const acceptBlock = hook.slice(hook.indexOf('function accept()'));
+  assert.ok(acceptBlock.indexOf('ringer.stop()') < acceptBlock.indexOf('tones.unlock(false)'), 'accept 先停铃声再开麦克风');
   const tones = read('frontend/src/calls/tones.ts');
-  assert.match(tones, /RINGBACK_TONE_HZ = 450/);
+  assert.match(tones, /RINGBACK_HZ = 450/);
   assert.match(tones, /setPhase/);
+  // 提示音与来电铃声都不再创建 AudioContext，避免抢占通话的音频会话。
+  assert.match(read('frontend/src/calls/wav.ts'), /createObjectURL/);
+  assert.doesNotMatch(read('frontend/src/calls/ringer.ts'), /new AudioContext/);
+});
+
+test('mobile calls keep the mic alive: audio session, track repair and no pagehide hangup', () => {
+  const client = read('frontend/src/calls/client.ts');
+  // iOS/安卓把音频会话切成 playback 是"对方听不到我"的头号原因。
+  assert.match(client, /enterCallAudioSession\(\)/);
+  assert.match(client, /reassertCallAudioSession\(\)/);
+  assert.match(read('frontend/src/calls/audio-session.ts'), /play-and-record/);
+  // 约束被拒时退回最宽松的麦克风，而不是直接失败。
+  assert.match(client, /getRelaxedMedia/);
+  assert.match(client, /sender\?\.replaceTrack/);
+  assert.match(client, /media-source/);
+  assert.match(client, /micIssue/);
+  // 手机锁屏/切后台会触发 pagehide，不能当成挂断。
+  const chatPage = read('frontend/src/pages/ChatPage.vue');
+  assert.doesNotMatch(chatPage, /addEventListener\('pagehide', voiceCall\.hangup\)/);
+  assert.match(chatPage, /addEventListener\('beforeunload', voiceCall\.hangup\)/);
+  assert.match(chatPage, /voiceCall\.recover\(\)/);
+  // 通话期间消息提示音必须让出音频会话。
+  const sound = read('frontend/src/composables/useMessageSound.js');
+  assert.match(sound, /isCallAudioActive/);
+  assert.match(sound, /onCallAudioChange/);
+  // 安卓 App 不再丢弃通话事件。
+  const hook = read('frontend/src/composables/useVoiceCall.ts');
+  assert.doesNotMatch(hook, /if \(!isCapacitorAndroid\) void client\.receive/, '安卓 WebView 也要处理 call_* 事件');
+  assert.match(hook, /void client\.receive\(event\)/);
+  assert.match(hook, /requestNativeMicrophonePermission/);
 });
 
 test('client pins relay transport and never falls back to STUN/P2P', () => {
