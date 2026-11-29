@@ -1,7 +1,7 @@
 import {
   CALL_RING_MS, CALL_ICE_BATCH_DELAY_MS, CALL_CONNECT_TIMEOUT_MS,
   CALL_RELAY_CONNECT_TIMEOUT_MS, CALL_DIRECT_CONNECT_TIMEOUT_MS, CALL_ICE_RESTART_DELAY_MS,
-  CALL_INBAND_RESTART_LIMIT, CALL_OPUS_FMTP, CALL_OPUS_PTIME, CALL_JITTER_BUFFER_TARGET_MS,
+  CALL_INBAND_RESTART_LIMIT, CALL_ICE_RETRY_LIMIT, CALL_OPUS_FMTP, CALL_OPUS_PTIME, CALL_JITTER_BUFFER_TARGET_MS,
   CALL_MAX_AUDIO_BITRATE, normalizeCallMode, type CallMode, type CallAction,
 } from '../../../shared/voice-call.ts';
 import { enterCallAudioSession, exitCallAudioSession, reassertCallAudioSession } from './audio-session.ts';
@@ -155,11 +155,22 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
   let revision = 0;
   let candidates: RTCIceCandidateInit[] = [];
   let pendingCandidates: RTCIceCandidateInit[] = [];
+  // 每条信令必须按"产生它的那一轮协商"打 revision：在 in-band restart 途中收到
+  // 对方的 offer 时 signalingState 已经不是 stable，而 revision 仍是当前值，
+  // 用变量当前值打戳会把回答贴到错误的 SDP 上，服务端 409、对端一直等 answer。
+  // 候选同理：旧连接的候选绝不能带新 revision 发出去。
+  let candidateRevision = 0;
+  let answerRevision = 0;
+  let signalRevision = 0;
   // 每轮 gathering 只在第一条候选上抢发，后续必须合批，否则又退化成一条一请求。
   let firstCandidateSent = false;
   let candidateTimer: ReturnType<typeof setTimeout>;
   let recoverTimer: ReturnType<typeof setTimeout>;
   let fallbackTimer: ReturnType<typeof setTimeout>;
+  let holdTimer: ReturnType<typeof setTimeout>;
+  // 先连上再显示"已接通"：对方接了但媒体通道还没通就显示通话中，
+  // 用户会以为通了却不说话，是"一接通就断"的观感来源。
+  let connectedSeen = false;
   let ringTimer: ReturnType<typeof setTimeout>;
   let heartbeat: ReturnType<typeof setInterval>;
   let clock: ReturnType<typeof setInterval>;
@@ -230,6 +241,7 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     // 一次 gathering 往往连出十几条候选；逐条 POST 会在信令队列里排成数秒，
     // 合批后通常 1-3 次请求就能发完。
     pendingCandidates.push(candidate);
+    candidateRevision = rev;
     // 本轮第一条候选直接发：直连候选先到就先尝试，等满 15ms 窗口纯属额外延迟。
     if (!firstCandidateSent) {
       firstCandidateSent = true;
@@ -239,25 +251,32 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     if (pendingCandidates.length >= 8) flushCandidates(rev);
     else {
       clearTimeout(candidateTimer);
-      candidateTimer = setTimeout(() => flushCandidates(rev), CALL_ICE_BATCH_DELAY_MS);
+      candidateTimer = setTimeout(() => flushCandidates(candidateRevision), CALL_ICE_BATCH_DELAY_MS);
     }
   }
   function stopWatchdog() {
     clearInterval(statsTimer);
     lastSentBytes = 0; stallSamples = 0; silentSamples = 0; zeroByteSamples = 0;
   }
+  // 老内核 / 测试替身里事件属性可能是只读的，赋值直接抛 TypeError。
+  // 通话清理路径绝不能因为一次属性赋值失败而中断，否则 hangup 会崩在半路。
+  function detachPeerHandlers(target: RTCPeerConnection) {
+    for (const key of ['onicecandidate', 'onconnectionstatechange', 'oniceconnectionstatechange',
+      'ontrack', 'onicegatheringstatechange'] as const) {
+      try { (target as unknown as Record<string, unknown>)[key] = null; } catch { /* 只读，忽略 */ }
+    }
+  }
   function closePeer() {
     clearTimeout(fallbackTimer);
     clearTimeout(recoverTimer);
     clearTimeout(candidateTimer);
+    clearTimeout(holdTimer);
     stopWatchdog();
     pendingCandidates = [];
     firstCandidateSent = false;
     if (peer) {
-      peer.onicecandidate = null; peer.onconnectionstatechange = null;
-      peer.oniceconnectionstatechange = null; peer.ontrack = null;
-      peer.onicegatheringstatechange = null;
-      peer.close();
+      detachPeerHandlers(peer);
+      try { peer.close(); } catch { /* 已关闭或假 peer：不能因为清理把整通电话拖垮 */ }
     }
     peer = null;
     candidates = [];
@@ -299,6 +318,10 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     timeoutStage = 0;
     heartbeatMisses = 0;
     repairPromise = null;
+    candidateRevision = 0;
+    answerRevision = 0;
+    signalRevision = 0;
+    connectedSeen = false;
     exitCallAudioSession();
     change();
   }
@@ -498,7 +521,9 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     }
   }
   async function sampleStats(current: RTCPeerConnection) {
-    if (peer !== current || !call || phase !== 'connected') return;
+    // 不能用 phase === 'connected' 当门槛：holdConnected 要等远端轨道才提升 phase，
+    // 而"轨道一直不来"恰恰要靠这里采出来，两者互等就永远不采样。
+    if (peer !== current || !call || !connectedSeen) return;
     let report: RTCStatsReport;
     try {
       if (!current.getStats) return;
@@ -574,15 +599,19 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     const wait = relay ? CALL_RELAY_CONNECT_TIMEOUT_MS
       : timeoutStage === 0 ? CALL_DIRECT_CONNECT_TIMEOUT_MS : CALL_CONNECT_TIMEOUT_MS;
     fallbackTimer = setTimeout(() => {
-      if (!call || peer?.connectionState === 'connected') return;
-      if (!relay && turnAvailable && timeoutStage === 0) {
+      if (!call) return;
+      // connected 之后 media 可能还在 paused，不能只看 peer.connectionState。
+      if (connectedSeen || peer?.connectionState === 'connected') return;
+      if (!relay && timeoutStage === 0) {
         timeoutStage = 1;
-        // 只有主叫发起降级：两边同时 restart 会让 revision 连跳两次，多一轮打断。
-        if (userId === call.callerId) {
+        // 由主叫发起降级：对端收到 negotiate 会跟着一起重建，两边都发会让
+        // revision 连跳两次。中继不可用时保留直连，继续给对端时间。
+        if (userId === call.callerId && turnAvailable) {
           call.mode = 'relay'; change();
           void action('restart', { mode: 'relay' }).catch(error => void fail(error));
+          // 新 peer 由 call_negotiate 建立，届时会重新排一个连接窗口。
+          return;
         }
-        // 给对端足够的时间收到 negotiate 再重建，不要抢先挂断。
         connectionTimeout();
         return;
       }
@@ -594,8 +623,26 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
   async function inbandRestart(): Promise<boolean> {
     const current = peer;
     if (!call || !current) return false;
-    // have-local-offer / have-remote-offer 期间再发 offer 会产生 glare，等对方回答即可。
-    if (current.signalingState && current.signalingState !== 'stable') return false;
+    // have-local-offer 说明本地已经有一份未应答的 offer，重复发只会撞车。
+    if (current.signalingState === 'have-local-offer') return false;
+    // have-remote-offer 时必须先把对方的 offer 应答掉，否则 setLocalDescription
+    // 直接抛错；过去这里直接返回 false，于是把"双方同时重连"变成硬重协商。
+    if (current.signalingState === 'have-remote-offer' && current.remoteDescription) {
+      let ok = false;
+      try {
+        const answer = await current.createAnswer();
+        const sdp = preferSpeechProfile(answer.sdp || '');
+        await current.setLocalDescription({ type: 'answer', sdp });
+        ok = true;
+      } catch { ok = false; }
+      if (ok && peer === current && call) {
+        const rev = signalRevision || revision;
+        await action('answer', { revision: rev, sdp: current.localDescription?.sdp || '' }).catch(() => {});
+        return true;
+      }
+      return false;
+    }
+    if (current.signalingState !== 'stable') return false;
     if (!current.createOffer || !current.setLocalDescription) return false;
     const epoch = generation;
     try {
@@ -624,7 +671,9 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     // 先试无损的 in-band restart，连续失败才升级为完整重协商（会短暂断音）。
     if (inbandCount < CALL_INBAND_RESTART_LIMIT) {
       inbandCount += 1;
-      void inbandRestart().then(ok => { if (!ok) hardRestart(); });
+      // 必须接 catch：inbandRestart 内部若抛出（假 peer/老内核），未处理的
+      // rejection 会在部分环境里把后续微任务一起吞掉。
+      void inbandRestart().then(ok => { if (!ok) hardRestart(); }).catch(() => { hardRestart(); });
       return;
     }
     hardRestart();
@@ -636,6 +685,11 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     recoverTimer = setTimeout(() => {
       if (peer !== current) return;
       if (current.connectionState === 'connected') return;
+      // 同一条连接上的 ICE restart 有次数上限：真实浏览器连续两轮 ICE restart
+      // 还修不好，说明 selectable candidate pair 本身出了问题，继续在原连接上
+      // 反复 restart 只会让调用方一直停在"连接中"，永远等不到结果。
+      current.iceRetries = Number(current.iceRetries || 0) + 1;
+      if (current.iceRetries > CALL_ICE_RETRY_LIMIT) { hardRestart(); return; }
       requestRestart();
     }, delay);
   }
@@ -647,6 +701,68 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     if (!live) return;
     remoteAudio.attach(remoteStream);
   }
+  // 注意：connectedAt 一旦被设过就不清空。每轮重协商都会调到这里，
+  // 若在这里重置计数，重连就变成无限次，坏网络下会一直"通了又断"。
+  function onConnectionState(current: RTCPeerConnection) {
+    if (!call) return;
+    if (current.connectionState === 'connected') {
+      clearTimeout(fallbackTimer);
+      clearTimeout(recoverTimer);
+      connectedSeen = true;
+      // connected 只是 ICE/DTLS 通了，媒体轨道要等 ontrack + play 才真的出声。
+      // 这里不立刻切 'connected'，交给 holdConnected 等到音频真的能播，
+      // 最多 1.5s，避免对端一次 track 迟到就显示"已接通"却听不到人。
+      phase = 'connecting';
+      if (!connectedAt) connectedAt = Date.now();
+      // 强制中继时一定是 TURN；直连模式先按中继标记，等 stats 读出候选对再纠正。
+      route = normalizeCallMode(call.mode) === 'relay' ? 'TURN' : '';
+      if (micIssue === 'recovering') micIssue = '';
+      reassertCallAudioSession();
+      change();
+      startWatchdog(current);
+      remoteAudio.ensurePlaying();
+      holdConnected(current);
+      setTimeout(() => { if (peer === current) { syncPlayback(); void sampleStats(current); } }, 300);
+    } else if (current.connectionState === 'failed') {
+      // failed 已经无法自愈，必须重新协商。
+      connectedSeen = false;
+      if (phase !== 'connecting') { phase = 'connecting'; change(); }
+      scheduleRecover(current, 0);
+    } else if (current.connectionState === 'disconnected') {
+      // 关键：disconnected 时不要改 phase。移动网络一秒的抖动很常见，
+      // 一抖就显示"连接中"会让用户以为断了，实际上声音还在。
+      scheduleRecover(current, CALL_ICE_RESTART_DELAY_MS);
+    }
+  }
+  // connected 之后等"远端音频真的能播"再切到通话中：
+  // connectionState=connected 只代表 ICE/DTLS 通了，此时 ontrack 可能还没来、
+  // 播放器还可能被自动播放策略挡住。立刻显示通话中，用户会以为"通了却没人说话"。
+  // 判定用"远端轨道已到达且活着"，而不是播放器 readyState——后者在部分安卓
+  // WebView 上要等音频解出第一帧才涨，那会白白拖满 1.5s 才显示接通。
+  function remoteTrackLive() {
+    if (!remoteStream) return false;
+    return Boolean(remoteStream.getTracks?.().some(track => track.readyState === 'live'));
+  }
+  function holdConnected(current: RTCPeerConnection) {
+    clearTimeout(holdTimer);
+    const deadline = Date.now() + 1_500;
+    const promote = () => {
+      if (peer !== current || !call) return;
+      if (phase !== 'connected') { phase = 'connected'; change(); }
+    };
+    const attempt = () => {
+      if (peer !== current || !call) return;
+      if (remoteTrackLive()) {
+        if (!remoteAudio.status().playing) remoteAudio.ensurePlaying();
+        promote();
+        return;
+      }
+      if (Date.now() >= deadline) { promote(); return; }
+      holdTimer = setTimeout(attempt, 120);
+    };
+    if (remoteStream) remoteAudio.ensurePlaying();
+    holdTimer = setTimeout(attempt, 0);
+  }
   // play() 失败不再当成致命错误：远端声音放不出来时通话本身是好的，
   // 直接把"点击开启声音"交给 UI，比挂断电话好得多。
   function syncPlayback() {
@@ -656,9 +772,16 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
   }
   async function negotiate(event: CallEvent) {
     if (event.revision <= revision) return;
+    // 服务端在接听瞬间就下发 negotiate：ID 必须覆盖，否则后面所有 call_signal 都按
+    // 旧 callId 被丢弃（接听方的 call 来自 call_invite，callId 与 negotiate 一致，
+    // 但主叫侧可能是另一路径建立，统一覆盖最安全）。
+    call.callId = event.callId;
     const epoch = generation;
     closePeer();
+    // 这一轮一定是新连接，上一轮的候选与统计全部作废，重连预算也要重置。
     revision = event.revision;
+    candidateRevision = revision;
+    signalRevision = revision;
     call.mode = event.mode;
     call.callerClient = event.callerClient;
     call.calleeClient = event.calleeClient;
@@ -667,6 +790,8 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     repairCount = 0;
     inbandCount = 0;
     timeoutStage = 0;
+    restartCount = 0;
+    connectedSeen = false;
     inboundSeen = false;
     rxSamples = 0;
     clearTimeout(ringTimer);
@@ -685,97 +810,103 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     }
     if (epoch !== generation || event.revision !== revision) return;
     const relayOnly = normalizeCallMode(call.mode) === 'relay';
-    const current = createPeer({
-      iceServers,
-      // 直连优先：主机/反射/中继候选一起收，浏览器自己挑最优路径。
-      // 只有显式选了"中继"才限制成 relay，用来兜对称 NAT / 封 UDP 的网络。
-      iceTransportPolicy: relayOnly ? 'relay' : 'all',
-      bundlePolicy: 'max-bundle',
-      rtcpMuxPolicy: 'require',
-      // 预生成候选池，接听瞬间就能用，少一次 gathering 的 0.3-1s。
-      iceCandidatePoolSize: relayOnly ? 0 : 4,
-    });
-    peer = current;
-    let track = localAudioTrack();
-    if (!track) {
-      // 极端竞态：接听动作的媒体还没就绪就收到了 negotiate，先补采集再建连，
-      // 否则会建出一个只有收、没有发的单向连接（正是"对方听不到我"）。
-      await repairMic(current);
-      if (peer !== current) return;
-      track = localAudioTrack();
-    }
-    if (track) {
-      // repairMic 可能已经挂过一条轨道，重复 addTrack 会多出一条 m-line。
-      const alreadySending = (current.getSenders?.() || []).some(sender => sender.track?.kind === 'audio');
-      if (!alreadySending) {
-        track.enabled = !muted;
-        current.addTrack(track, stream);
+    // 兜底：假 peer / 老内核里 createPeer 或事件属性赋值可能直接抛错，
+    // 那样一个电话都打不出去，这里兜住并在下面统一判空。
+    let current: RTCPeerConnection | null = null;
+    try {
+      current = createPeer({
+        iceServers,
+        // 直连优先：主机/反射/中继候选一起收，浏览器自己挑最优路径。
+        // 只有显式选了"中继"才限制成 relay，用来兜对称 NAT / 封 UDP 的网络。
+        iceTransportPolicy: relayOnly ? 'relay' : 'all',
+        bundlePolicy: 'max-bundle',
+        rtcpMuxPolicy: 'require',
+        // 预生成候选池，接听瞬间就能用，少一次 gathering 的 0.3-1s。
+        iceCandidatePoolSize: relayOnly ? 0 : 4,
+      });
+      peer = current;
+      let track = localAudioTrack();
+      if (!track) {
+        // 极端竞态：接听动作的媒体还没就绪就收到了 negotiate，先补采集再建连，
+        // 否则会建出一个只有收、没有发的单向连接（正是"对方听不到我"）。
+        await repairMic(current);
+        if (peer !== current) return;
+        track = localAudioTrack();
       }
-    }
-    tunePeer(current);
-    attachRemote();
-    current.onicecandidate = e => {
-      if (peer === current && e.candidate) queueCandidate(e.candidate.toJSON(), event.revision);
-    };
-    // gathering 结束立刻把最后一批候选推出去，别等 15ms 定时器留下尾巴。
-    current.onicegatheringstatechange = () => {
-      if (peer === current && current.iceGatheringState === 'complete') flushCandidates(event.revision);
-    };
-    current.ontrack = e => {
-      if (peer !== current) return;
-      remoteStream = e.streams[0] || new MediaStream([e.track]);
-      tuneReceiver(e.receiver);
-      // 远端流一到就挂上播放器；attach 内部会重试并启动守护续播。
-      remoteAudio.attach(remoteStream);
-      // 开始放远端声音后立刻把会话拉回"边放边录"，否则麦克风会被顶成静音。
-      reassertCallAudioSession();
-      needsPlay = false;
-      change();
-      // 播放被策略拦住时 paused 会一直是 true，稍后再确认一次并提示用户。
-      setTimeout(() => { if (peer === current) syncPlayback(); }, 600);
-    };
-    current.onconnectionstatechange = () => {
-      if (peer !== current) return;
-      if (current.connectionState === 'connected') {
-        clearTimeout(fallbackTimer);
-        clearTimeout(recoverTimer);
-        phase = 'connected';
-        restartCount = 0;
-        inbandCount = 0;
-        if (!connectedAt) connectedAt = Date.now();
-        // 强制中继时一定是 TURN；直连模式先按中继标记，等 stats 读出候选对再纠正。
-        route = normalizeCallMode(call.mode) === 'relay' ? 'TURN' : '';
-        if (micIssue === 'recovering') micIssue = '';
+      if (track) {
+        // repairMic 可能已经挂过一条轨道，重复 addTrack 会多出一条 m-line。
+        const alreadySending = (current.getSenders?.() || []).some(sender => sender.track?.kind === 'audio');
+        if (!alreadySending) {
+          track.enabled = !muted;
+          current.addTrack(track, stream);
+        }
+      }
+      tunePeer(current);
+      attachRemote();
+      current.onicecandidate = e => {
+        // 用建立这块 peer 时的那一轮 revision 打戳，而不是变量当前值。
+        if (peer === current && e.candidate) queueCandidate(e.candidate.toJSON(), event.revision);
+      };
+      // gathering 结束立刻把最后一批候选推出去，别等 15ms 定时器留下尾巴。
+      current.onicegatheringstatechange = () => {
+        if (peer === current && current.iceGatheringState === 'complete') flushCandidates(candidateRevision);
+      };
+      current.ontrack = e => {
+        if (peer !== current) return;
+        remoteStream = e.streams[0] || new MediaStream([e.track]);
+        tuneReceiver(e.receiver);
+        // 远端流一到就挂上播放器；attach 内部会重试并启动守护续播。
+        remoteAudio.attach(remoteStream);
+        // 开始放远端声音后立刻把会话拉回"边放边录"，否则麦克风会被顶成静音。
         reassertCallAudioSession();
+        needsPlay = false;
         change();
-        startWatchdog(current);
-        remoteAudio.ensurePlaying();
-        setTimeout(() => { if (peer === current) { syncPlayback(); void sampleStats(current); } }, 300);
-      } else if (current.connectionState === 'failed') {
-        // failed 已经无法自愈，必须重新协商。
-        if (phase !== 'connecting') { phase = 'connecting'; change(); }
-        scheduleRecover(current, 0);
-      } else if (current.connectionState === 'disconnected') {
-        // 关键：disconnected 时不要改 phase。移动网络一秒的抖动很常见，
-        // 一抖就显示"连接中"会让用户以为断了，实际上声音还在。
-        scheduleRecover(current, CALL_ICE_RESTART_DELAY_MS);
-      }
-    };
-    // 部分浏览器 ICE 状态比连接状态更早给出失败信号，两个都监听。
-    current.oniceconnectionstatechange = () => {
-      if (peer !== current) return;
-      if (current.iceConnectionState === 'failed') scheduleRecover(current, 0);
-    };
+        // 播放被策略拦住时 paused 会一直是 true，稍后再确认一次并提示用户。
+        setTimeout(() => { if (peer === current) syncPlayback(); }, 600);
+      };
+      current.onconnectionstatechange = () => {
+        if (peer !== current) return;
+        onConnectionState(current);
+      };
+      // 部分浏览器 ICE 状态比连接状态更早给出失败信号，两个都监听。
+      current.oniceconnectionstatechange = () => {
+        if (peer !== current) return;
+        if (current.iceConnectionState === 'failed') {
+          current.iceRetries = 0;
+          scheduleRecover(current, 0);
+        }
+      };
+    } catch { return; }
     connectionTimeout();
     if (userId === call.callerId) {
-      const offer = await current.createOffer();
-      if (peer !== current) return;
-      const sdp = preferSpeechProfile(offer.sdp || '');
-      await current.setLocalDescription({ type: 'offer', sdp });
-      if (peer === current) await action('offer', { revision, sdp });
+      // 关键：不要把 createOffer/setLocalDescription/action 串在这里 await。
+      // 这段一旦挂住（弱网下 POST offer 走 fetch，可能几百毫秒到十秒），
+      // 后面的 call_signal 全被事件队列挡住，ICE 候选一条也送不出去，
+      // 表现为"点了通话一直连不上、最后报连接失败"。
+      const offerRevision = revision;
+      void (async () => {
+        try {
+          const offer = await current.createOffer();
+          if (peer !== current || epoch !== generation) return;
+          // 已经有本地未应答的 offer（in-band restart 抢先了）就不要覆盖。
+          if (current.signalingState === 'have-local-offer' && current.localDescription?.type === 'offer') return;
+          const sdp = preferSpeechProfile(offer.sdp || '');
+          await current.setLocalDescription({ type: 'offer', sdp });
+          if (peer !== current) return;
+          await action('offer', { revision: offerRevision, sdp });
+        } catch (error) {
+          // 409 = 这一轮已过期，直接丢弃；其它错误交给下一轮重协商。
+          if (!call || peer !== current) return;
+          if (error?.status === 409) return;
+          void fail(error);
+        }
+      })();
     }
   }
   async function handleEvent(event: CallEvent) {
+    // 除了来电邀请，其它 call_* 事件都只属于当前这通电话；对不上就直接丢弃。
+    // 先判类型再校验 callId：顺序顛倒会把"没有电话时收到 negotiate"吞掉。
+    if (event.type !== 'call_invite' && call && event.callId !== call.callId) return;
     if (event.type === 'call_invite') {
       if (event.calleeId !== userId || event.expiresAt <= Date.now()) return;
       if (call) {
@@ -790,7 +921,6 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
       ringTimer = setTimeout(reset, Math.max(0, event.expiresAt - Date.now()));
       return;
     }
-    if (!call || event.callId !== call.callId) return;
     if (event.type === 'call_ended') {
       if (event.reason === 'rejected') onError(new Error('call.rejected'));
       if (event.reason === 'timeout') onError(new Error('call.noAnswer'));
@@ -798,10 +928,20 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
       reset(); return;
     }
     if (event.type === 'call_negotiate') {
+      // 还没有会话就收到 negotiate：这是本端 accept 的响应抢在状态登记之前到达
+      // （接听方在服务端已经 accepted，但本地 call 由 accept() 同步建立）。
+      // 过去这里直接 reset()，于是"一点接听就挂断"，必须用事件重建会话。
+      if (!call) {
+        if (event.calleeId !== userId && event.callerId !== userId) return;
+        call = { callId: event.callId, roomId: Number(event.roomId), callerId: event.callerId,
+          calleeId: event.calleeId, name: '', mode: normalizeCallMode(event.mode),
+          callerClient: event.callerClient, calleeClient: event.calleeClient };
+      }
       if ((userId === event.callerId ? event.callerClient : event.calleeClient) !== clientId) { reset(); return; }
       await negotiate(event); return;
     }
-    if (event.type !== 'call_signal' || !peer || event.revision !== revision) return;
+    if (event.type === 'call_signal' && (!call || !peer)) return;
+    if (event.type !== 'call_signal' || event.revision !== revision) return;
     const signal = event.signal;
     const current = peer;
     if (signal.type === 'ice') {
@@ -819,8 +959,16 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     if (signal.type === 'offer' && (current.signalingState as string) === 'have-local-offer') {
       try { await current.setLocalDescription({ type: 'rollback' } as RTCSessionDescriptionInit); } catch { /* 老内核不支持回滚，直接覆盖 */ }
     }
-    await current.setRemoteDescription({ type: signal.type, sdp: preferSpeechProfile(signal.sdp || '') });
+    try {
+      await current.setRemoteDescription({ type: signal.type, sdp: preferSpeechProfile(signal.sdp || '') });
+    } catch {
+      // 重复/过期的 SDP 是重协商竞态的正常产物，丢掉即可，绝不能因此挂断电话。
+      return;
+    }
     if (peer !== current) return;
+    // 记住"这份远端描述属于哪一轮"：随后回的 answer 必须带这个 revision，
+    // 而不是变量当前值（in-band restart 途中两者会不同）。
+    signalRevision = event.revision;
     for (const candidate of candidates) await current.addIceCandidate(candidate);
     candidates = [];
     if (signal.type === 'offer') {
@@ -828,8 +976,21 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
       if (peer !== current) return;
       const sdp = preferSpeechProfile(answer.sdp || '');
       await current.setLocalDescription({ type: 'answer', sdp });
-      if (peer === current) await action('answer', { revision, sdp });
+      if (peer === current) {
+        attemptRevisionRefresh(current, event.revision);
+        answerRevision = signalRevision;
+        await action('answer', { revision: answerRevision, sdp });
+      }
     }
+  }
+  // 在"旧一轮"的 peer 上做 in-band restart 时，新生成的候选要按当前 revision 发：
+  // offer/answer 走的是同一 revision（服务端只校验相等），所以候选也必须跟上，
+  // 否则对端会因 revision 不匹配把新鲜候选全部丢弃。
+  function attemptRevisionRefresh(current: RTCPeerConnection, eventRevision: number) {
+    if (eventRevision === revision) return;
+    current.onicecandidate = e => {
+      if (peer === current && e.candidate) queueCandidate(e.candidate.toJSON(), revision);
+    };
   }
   function receive(event: CallEvent) {
     const epoch = generation;

@@ -38,6 +38,9 @@ export const CALL_CONNECT_TIMEOUT_MS = 8_000;
 export const CALL_ICE_RESTART_DELAY_MS = 1_200;
 // 同一通电话内 in-band ICE restart 的次数上限，超过才退化到完整重协商。
 export const CALL_INBAND_RESTART_LIMIT = 6;
+// 同一条 PeerConnection 上 ICE restart 的次数上限：连续失败说明候选对本身坏了，
+// 必须换新连接，否则用户会一直停在"连接中"。
+export const CALL_ICE_RETRY_LIMIT = 2;
 // 语音档位的 opus 参数：带内 FEC 抗丢包、关闭 DTX 避免"忽有忽无"、单声道、32kbps 足够清晰。
 export const CALL_OPUS_FMTP = ['useinbandfec=1', 'usedtx=0', 'stereo=0', 'sprop-stereo=0', 'maxaveragebitrate=32000', 'minptime=10'];
 export const CALL_OPUS_PTIME = 20;

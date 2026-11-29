@@ -194,6 +194,13 @@ test('browser client prefers direct P2P, tunes audio, and releases the microphon
     assert.match(offer.sdp, /usedtx=0/);
     assert.match(offer.sdp, /ptime:20/);
     h.peers[0].connectionState = 'connected'; h.peers[0].onconnectionstatechange();
+    // ICE 通了不等于"能听到人"：远端轨道没到之前保持在 connecting，
+    // 由 holdConnected 在音频可播（或 1.5s 到点）后再切 connected，
+    // 否则用户会看到"已接通"却没人说话。
+    assert.equal(h.states.at(-1).phase, 'connecting');
+    // 把远端轨道送来，音频可播后立刻提升。
+    h.peers[0].ontrack?.({ streams: [{ getTracks: () => [{ kind: 'audio', readyState: 'live' }] }], track: { kind: 'audio' }, receiver: {} });
+    await new Promise(resolve => setTimeout(resolve, 60));
     assert.equal(h.states.at(-1).phase, 'connected');
     h.client.toggleMute(); assert.equal(h.track.enabled, false);
     await h.client.hangup();

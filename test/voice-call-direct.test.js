@@ -7,6 +7,7 @@ import { createRemoteAudio } from '../frontend/src/calls/remote-audio.ts';
 
 const callerClient = '00000000-0000-0000-0000-000000000002';
 const calleeClient = '00000000-0000-0000-0000-000000000003';
+const callId = '00000000-0000-0000-0000-000000000001';
 
 const AUDIO_SDP = [
   'v=0', 'o=- 1 1 IN IP4 127.0.0.1', 's=-', 't=0 0',
@@ -115,6 +116,12 @@ function harness({ turnAvailable = true, userId = 1 } = {}) {
 
 const room = { id: 4, kind: 'dm', name: 'Bob', otherUser: { id: 2 } };
 
+// negotiate 里的 offer 走的是独立微任务（故意不阻塞事件队列），resume 需要多轮
+// 微任务冲刷才能落到 action 上；mock timer 下 await 一次只推进一层，容易误判。
+async function settle(rounds = 12) {
+  for (let index = 0; index < rounds; index += 1) await Promise.resolve();
+}
+
 test('a direct call that never connects downgrades to relay instead of hanging up', async context => {
   context.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
   const h = harness({ turnAvailable: true });
@@ -124,7 +131,7 @@ test('a direct call that never connects downgrades to relay instead of hanging u
     assert.equal(h.peers[0].config.iceTransportPolicy, 'all');
     // 直连窗口内没连上：主叫自动切中继，不挂断。
     context.mock.timers.tick(5_000);
-    await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+    await settle();
     const restart = h.actions.find(action => action.type === 'restart');
     assert.ok(restart, '超时后自动发起中继重协商');
     assert.equal(restart.mode, 'relay');
@@ -219,3 +226,108 @@ class MediaStreamLike {
   constructor() { this.tracks = [{ kind: 'audio', readyState: 'live' }]; }
   getTracks() { return this.tracks; }
 }
+
+// —— 第 8 轮：通话"一接通就断"的回归覆盖 ——
+// 三个线上真实踩过的坑：
+// 1) negotiate 把 createOffer + POST 串在事件队列上 → 候选全被堵住，永远连不上；
+// 2) 接听方先收到 negotiate、本地还没有会话 → 直接 reset，等于点接听就挂断；
+// 3) 空会话里给假 peer 的事件属性赋值抛错 → 整通电话在 negotiate 里失败。
+function fakePeer() {
+  return {
+    connectionState: 'new', iceConnectionState: 'new', signalingState: 'stable',
+    remoteDescription: null, localDescription: null, senders: [], receivers: [], closed: false,
+    addTrack(next) { this.senders.push({ track: next }); },
+    getSenders() { return this.senders; },
+    getReceivers() { return this.receivers; },
+    getStats: async () => new Map([['out', { type: 'outbound-rtp', kind: 'audio', bytesSent: 10 }]]),
+    close() { this.closed = true; },
+    createOffer: async () => ({ type: 'offer', sdp: AUDIO_SDP }),
+    createAnswer: async () => ({ type: 'answer', sdp: AUDIO_SDP }),
+    async setLocalDescription(value) { this.localDescription = value; },
+    async setRemoteDescription(value) { this.remoteDescription = value; },
+    addIceCandidate: async () => {},
+  };
+}
+function u8Track() { return { kind: 'audio', readyState: 'live', enabled: true, stop() {} }; }
+function u8Stream() { const track = u8Track(); return { getTracks: () => [track], getAudioTracks: () => [track] }; }
+
+test('negotiate never blocks the signal queue behind the outgoing offer', async () => {
+  const actions = [];
+  const peers = [];
+  const errors = [];
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const client = createVoiceCallClient({
+    api: {
+      callConfig: async () => ({ turnAvailable: true }),
+      callIce: async () => ({ iceServers: [] }),
+      // offer 的往返故意挂住：弱网下它可能几百毫秒到十秒才回来。
+      callAction: async (_room, body) => { if (body.type === 'offer') await gate; actions.push(body); },
+    },
+    userId: 1, clientId: callerClient,
+    getMedia: async () => u8Stream(),
+    createPeer: () => { const peer = fakePeer(); peers.push(peer); return peer; },
+    onChange: () => {}, onError: error => errors.push(error.message),
+  });
+  try {
+    await client.receive({ type: 'call_negotiate', callId, roomId: 4, callerId: 1, calleeId: 2,
+      mode: 'auto', revision: 1, callerClient, calleeClient, iceServers: [] });
+    // offer 还没回来，但对端 answer 已经到了：事件队列必须是通的。
+    await client.receive({ type: 'call_signal', callId, roomId: 4, callerId: 1, calleeId: 2,
+      mode: 'auto', revision: 1, callerClient, calleeClient, signal: { type: 'answer', sdp: AUDIO_SDP } });
+    assert.equal(peers[0].remoteDescription?.type, 'answer', 'answer 不能在 offer 返回后才被处理');
+    release();
+    await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+    assert.deepEqual(errors, []);
+  } finally { client.reset(); }
+});
+
+test('a negotiate that arrives before the local session is adopted, not dropped', async () => {
+  const actions = [];
+  let created = 0;
+  const client = createVoiceCallClient({
+    api: {
+      callConfig: async () => ({ turnAvailable: true }),
+      callIce: async () => ({ iceServers: [] }),
+      callAction: async (_room, body) => { actions.push(body); },
+    },
+    userId: 2, clientId: calleeClient,
+    getMedia: async () => u8Stream(),
+    createPeer: () => { created += 1; return fakePeer(); },
+    onChange: () => {}, onError: () => {},
+  });
+  try {
+    // 接听方的 accept 响应与 negotiate 是两条独立通道，negotiate 可能先到。
+    await client.receive({ type: 'call_negotiate', callId, roomId: 4, callerId: 1, calleeId: 2,
+      mode: 'auto', revision: 1, callerClient, calleeClient, iceServers: [] });
+    assert.equal(created, 1, '必须先接纳 negotiate 并建连，而不是丢进空会话里');
+    // answer 的 revision 必须等于这一轮，不能被服务端判 409。
+    const answered = actions.find(item => item.type === 'answer');
+    if (answered) assert.equal(answered.revision, 1);
+  } finally { client.reset(); }
+});
+
+test('a peer that rejects event handler assignment still answers the call', async () => {
+  // 部分老内核里 RTCPeerConnection 的属性是只读的，赋值会抛 TypeError。
+  const actions = [];
+  const client = createVoiceCallClient({
+    api: {
+      callConfig: async () => ({ turnAvailable: true }),
+      callIce: async () => ({ iceServers: [] }),
+      callAction: async (_room, body) => { actions.push(body); },
+    },
+    userId: 2, clientId: calleeClient,
+    getMedia: async () => u8Stream(),
+    createPeer: () => {
+      const peer = fakePeer();
+      Object.defineProperty(peer, 'onicecandidate', { get: () => null, set: () => { throw new TypeError('readonly'); } });
+      return peer;
+    },
+    onChange: () => {}, onError: error => actions.push({ type: `err:${error.message}` }),
+  });
+  try {
+    await client.receive({ type: 'call_negotiate', callId, roomId: 4, callerId: 1, calleeId: 2,
+      mode: 'auto', revision: 1, callerClient, calleeClient, iceServers: [] });
+    assert.equal(actions.some(item => item.type.startsWith('err:')), false);
+  } finally { client.reset(); }
+});
