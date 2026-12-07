@@ -10,7 +10,7 @@ const CALLER = { id: 1, client: '00000000-0000-0000-0000-0000000000c1' };
 const CALLEE = { id: 2, client: '00000000-0000-0000-0000-0000000000c2' };
 const ROOM = 4;
 
-function sdp(kind, ufrag) {
+function sdp(_kind, ufrag) {
   return ['v=0', 'o=- 1 2 IN IP4 127.0.0.1', 's=-', 't=0 0',
     `a=ice-ufrag:${ufrag}`, 'm=audio 9 UDP/TLS/RTP/SAVPF 111',
     'a=rtpmap:111 opus/48000/2', 'a=fmtp:111 minptime=10;useinbandfec=1', 'a=sendrecv', 'a=mid:0'].join('\r\n');
@@ -161,6 +161,12 @@ async function until(predicate, timeoutMs = 2_000) {
   return predicate();
 }
 
+// connecting 只是过渡态：机器快时从 permission 到 connected 可能不到一个轮询间隔，
+// 只看“最后一帧”会漏采样。改为检查整条状态历史里是否出现过该阶段。
+function sawPhase(states, phase) {
+  return states.some(value => value?.phase === phase);
+}
+
 test('a full call reaches connected on both sides through real server state transitions', async () => {
   const { clients, room } = buildWorld();
   const caller = clients[CALLER.id];
@@ -169,7 +175,7 @@ test('a full call reaches connected on both sides through real server state tran
     await caller.client.start(room, 'auto');
     assert.equal(await until(() => callee.states.at(-1)?.phase === 'incoming'), true, '对方收到来电');
     callee.client.accept('auto');
-    assert.equal(await until(() => callee.states.at(-1)?.phase === 'connecting'), true, '点接听后进入连接中');
+    assert.equal(await until(() => sawPhase(callee.states, 'connecting')), true, '点接听后进入连接中');
     assert.equal(await until(() => caller.states.at(-1)?.phase === 'connected' && callee.states.at(-1)?.phase === 'connected'), true, '双方都要真正接通');
     assert.deepEqual([...caller.errors, ...callee.errors].map(error => error.message), []);
   } finally {
