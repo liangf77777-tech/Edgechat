@@ -1,8 +1,9 @@
 import {
   CALL_RING_MS, CALL_ICE_BATCH_DELAY_MS, CALL_CONNECT_TIMEOUT_MS,
   CALL_RELAY_CONNECT_TIMEOUT_MS, CALL_DIRECT_CONNECT_TIMEOUT_MS, CALL_ICE_RESTART_DELAY_MS,
+  CALL_CONNECT_STAGE_LIMIT,
   CALL_INBAND_RESTART_LIMIT, CALL_ICE_RETRY_LIMIT, CALL_OPUS_FMTP, CALL_OPUS_PTIME, CALL_JITTER_BUFFER_TARGET_MS,
-  CALL_MAX_AUDIO_BITRATE, normalizeCallMode, type CallMode, type CallAction,
+  CALL_MAX_AUDIO_BITRATE, CALL_STUN_SERVERS, normalizeCallMode, type CallMode, type CallAction,
 } from '../../../shared/voice-call.ts';
 import { enterCallAudioSession, exitCallAudioSession, reassertCallAudioSession } from './audio-session.ts';
 import { createRemoteAudio } from './remote-audio.ts';
@@ -200,6 +201,15 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
   let timeoutStage = 0;
   let heartbeatMisses = 0;
   let lastTuneAt = 0;
+  // 本端收集到的候选数量。为 0 说明这台设备/网络根本没有可用的建连地址
+  // （WebRTC 被策略禁用、VPN 劫持、WebView 没有网络权限），必须换一条连接重试，
+  // 而不是让用户对着"正在连接"等二十秒。
+  let localCandidates = 0;
+  // 本轮协商拿到的 ICE 配置。直连窗口用完时要把中继候选补进同一条连接，
+  // 所以必须记住"已经有哪些服务器"，避免每次都重新问服务端。
+  let iceServers: RTCIceServer[] = [];
+  // 已经发出 restart/accept 但还没等到 call_negotiate 时的兜底计时器。
+  let negotiateTimer: ReturnType<typeof setTimeout>;
 
   // 远端播放器由 remote-audio 统一管理：手势内预热、守护续播、失败上报。
   const remoteAudio = createRemoteAudio({ createAudio });
@@ -291,6 +301,7 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
   function reset() {
     generation++;
     clearTimeout(ringTimer);
+    clearTimeout(negotiateTimer);
     clearInterval(heartbeat);
     clearInterval(clock);
     stopWatchdog();
@@ -322,6 +333,8 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     answerRevision = 0;
     signalRevision = 0;
     connectedSeen = false;
+    localCandidates = 0;
+    iceServers = [];
     exitCallAudioSession();
     change();
   }
@@ -426,6 +439,9 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
       if (!await prepareMedia(epoch, forced === 'relay')) return;
       call.mode = forced;
       phase = 'connecting'; change();
+      // 接听成功后服务端会立刻广播 negotiate；这条事件丢了就会一直停在
+      // "正在连接"，所以给"等 negotiate"本身也设一个上限。
+      awaitNegotiate();
       await action('accept', { mode: call.mode });
       if (epoch === generation) startTimers();
     } catch (error) { if (epoch === generation) await fail(error); }
@@ -591,7 +607,9 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     if (!current.getStats) return;
     statsTimer = setInterval(() => { void sampleStats(current); }, MIC_WATCH_INTERVAL_MS);
   }
-  // 连接窗口：直连优先，窗口用完自动降级中继，而不是把已拨通的电话挂掉。
+  // 连接窗口：直连优先，窗口用完就把中继候选补进**同一条**连接就地重协商。
+  // 过去这里发 restart 让服务端推进 revision、两端重建 peer：在弱网下这等于
+  // 把已经收集到一半的候选全部作废重来，用户看到的就是"一直正在连接，然后失败"。
   function connectionTimeout() {
     clearTimeout(fallbackTimer);
     if (!call) return;
@@ -602,21 +620,46 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
       if (!call) return;
       // connected 之后 media 可能还在 paused，不能只看 peer.connectionState。
       if (connectedSeen || peer?.connectionState === 'connected') return;
-      if (!relay && timeoutStage === 0) {
-        timeoutStage = 1;
-        // 由主叫发起降级：对端收到 negotiate 会跟着一起重建，两边都发会让
-        // revision 连跳两次。中继不可用时保留直连，继续给对端时间。
-        if (userId === call.callerId && turnAvailable) {
-          call.mode = 'relay'; change();
-          void action('restart', { mode: 'relay' }).catch(error => void fail(error));
-          // 新 peer 由 call_negotiate 建立，届时会重新排一个连接窗口。
-          return;
-        }
-        connectionTimeout();
+      timeoutStage += 1;
+      // 一条候选都没收集到、并且 gathering 已经结束：这条连接根本没有可用地址
+      // （WebRTC 被策略关掉、VPN 劫持、WebView 没有网络权限）。换一条连接重新收集，
+      // 比让用户对着"正在连接"等到超时有用。
+      const gatheringDead = localCandidates === 0 && (peer?.iceGatheringState === 'complete' || timeoutStage >= 2);
+      if (gatheringDead && restartCount < MAX_RESTARTS) { hardRestart(); return; }
+      if (timeoutStage >= CALL_CONNECT_STAGE_LIMIT) { void fail(new Error('call.connectionFailed')); return; }
+      // 只由主叫做降级：两端同时改会让信令互相覆盖。中继不可用时继续等直连。
+      if (!relay && timeoutStage === 1 && userId === call.callerId && turnAvailable && peer) {
+        call.mode = 'relay'; change();
+        void degradeToRelay().then(ok => {
+          if (!call) return;
+          if (ok) connectionTimeout();
+          else hardRestart();
+        }).catch(() => { if (call) hardRestart(); });
         return;
       }
-      void fail(new Error('call.connectionFailed'));
+      connectionTimeout();
     }, wait);
+  }
+  // 把中继服务器补进现有 PeerConnection：setConfiguration 只影响后续 gathering，
+  // 已经建立的候选对与 DTLS 都不受影响，所以不需要重建 peer、也不推进 revision。
+  async function degradeToRelay(): Promise<boolean> {
+    const current = peer;
+    if (!call || !current) return false;
+    let servers = iceServers;
+    if (!servers.some(server => [server.urls].flat().some(url => /^turns?:/i.test(String(url))))) {
+      try {
+        const config = await api.callIce(call.roomId, call.callId, clientId);
+        if (peer !== current || !call) return false;
+        servers = config.iceServers;
+      } catch { return false; }
+    }
+    if (!servers.some(server => [server.urls].flat().some(url => /^turns?:/i.test(String(url))))) return false;
+    iceServers = servers;
+    try {
+      // 保持 'all'：主机/反射候选继续有效，只是多出中继这一条退路。
+      current.setConfiguration({ iceServers: servers, iceTransportPolicy: 'all' });
+    } catch { return false; }
+    return inbandRestart();
   }
   // in-band ICE restart：在原 PeerConnection 上重新协商 ICE，媒体通道不拆，
   // 声音最多顿几十毫秒。这是"移动网络下通话一卡就断"的关键修复点。
@@ -657,11 +700,29 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
       return false;
     }
   }
+  // 请求服务端推进 revision 并广播 negotiate。这条事件一旦在途中丢了
+  // （WS 半开、写超时），本端会永远停在"正在连接"，所以必须配一个上限。
+  function awaitNegotiate() {
+    clearTimeout(negotiateTimer);
+    const epoch = generation;
+    negotiateTimer = setTimeout(() => {
+      if (!call || epoch !== generation || connectedSeen) return;
+      // 还在响铃（对端没接）不算异常，由振铃计时器负责。
+      if (phase !== 'connecting') return;
+      if (peer?.connectionState === 'connected') return;
+      void fail(new Error('call.connectionFailed'));
+    }, 12_000);
+  }
   function hardRestart() {
     if (!call) return;
     restartCount += 1;
     if (restartCount > MAX_RESTARTS) { void fail(new Error('call.connectionFailed')); return; }
-    void action('restart', { mode: normalizeCallMode(call.mode) }).catch(() => {});
+    awaitNegotiate();
+    void action('restart', { mode: normalizeCallMode(call.mode) }).catch(error => {
+      // 409 表示服务端认为这通电话还没到可重协商的阶段（对方尚未接听），
+      // 此时不会有 negotiate 回来，别让兜底计时器把它当成失败。
+      if (error?.status === 409) clearTimeout(negotiateTimer);
+    });
   }
   function requestRestart() {
     if (!call) return;
@@ -777,6 +838,7 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     // 但主叫侧可能是另一路径建立，统一覆盖最安全）。
     call.callId = event.callId;
     const epoch = generation;
+    clearTimeout(negotiateTimer);
     closePeer();
     // 这一轮一定是新连接，上一轮的候选与统计全部作废，重连预算也要重置。
     revision = event.revision;
@@ -794,28 +856,21 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     connectedSeen = false;
     inboundSeen = false;
     rxSamples = 0;
+    localCandidates = 0;
     clearTimeout(ringTimer);
-    // 服务端在接听时已随 negotiate 下发 ICE 配置（STUN + TURN）。
-    // 只有旧服务端才需要再走一次 /ice 兜底。
-    let iceServers = event.iceServers;
-    if (!iceServers) {
-      try {
-        iceServers = (await api.callIce(call.roomId, call.callId, clientId)).iceServers;
-      } catch {
-        // 手机弱网第一次取凭据失败很常见，给一次重试再判定。
-        await new Promise(resolve => setTimeout(resolve, 400));
-        if (epoch !== generation || event.revision !== revision) return;
-        iceServers = (await api.callIce(call.roomId, call.callId, clientId)).iceServers;
-      }
-    }
-    if (epoch !== generation || event.revision !== revision) return;
     const relayOnly = normalizeCallMode(call.mode) === 'relay';
+    // 建连必须同步开始：先用本地 STUN 列表（或服务端随 negotiate 下发的配置）
+    // 建出 peer，TURN 凭据再异步补进来。反过来先 await /ice 再建 peer，
+    // 中间那段"还没有 peer"的窗口里到达的 offer 与候选会被整批丢弃，
+    // 对端永远等不到 answer —— 这就是"点接通后一直正在连接"的直接成因。
+    const initialServers = event.iceServers?.length ? event.iceServers : CALL_STUN_SERVERS;
+    iceServers = initialServers;
     // 兜底：假 peer / 老内核里 createPeer 或事件属性赋值可能直接抛错，
     // 那样一个电话都打不出去，这里兜住并在下面统一判空。
     let current: RTCPeerConnection | null = null;
     try {
       current = createPeer({
-        iceServers,
+        iceServers: initialServers,
         // 直连优先：主机/反射/中继候选一起收，浏览器自己挑最优路径。
         // 只有显式选了"中继"才限制成 relay，用来兜对称 NAT / 封 UDP 的网络。
         iceTransportPolicy: relayOnly ? 'relay' : 'all',
@@ -844,8 +899,10 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
       tunePeer(current);
       attachRemote();
       current.onicecandidate = e => {
+        if (peer !== current || !e.candidate) return;
+        localCandidates += 1;
         // 用建立这块 peer 时的那一轮 revision 打戳，而不是变量当前值。
-        if (peer === current && e.candidate) queueCandidate(e.candidate.toJSON(), event.revision);
+        queueCandidate(e.candidate.toJSON(), event.revision);
       };
       // gathering 结束立刻把最后一批候选推出去，别等 15ms 定时器留下尾巴。
       current.onicegatheringstatechange = () => {
@@ -878,6 +935,22 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
       };
     } catch { return; }
     connectionTimeout();
+    // TURN 凭据异步补齐：拿不到就继续用 STUN 直连，拿到后只更新配置，
+    // 下一次 gathering（连接窗口用尽时的就地 ICE restart）就会带上中继候选。
+    if (!event.iceServers?.length) {
+      void (async () => {
+        let servers: RTCIceServer[] | null = null;
+        for (const delay of [0, 400]) {
+          if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+          if (!call || peer !== current || epoch !== generation) return;
+          try { servers = (await api.callIce(call.roomId, call.callId, clientId)).iceServers || null; } catch { servers = null; }
+          if (servers?.length) break;
+        }
+        if (!servers?.length || !call || peer !== current || epoch !== generation) return;
+        iceServers = servers;
+        try { current.setConfiguration({ iceServers: servers, iceTransportPolicy: relayOnly ? 'relay' : 'all' }); } catch { /* 老内核不支持热更新配置，仍可用直连 */ }
+      })();
+    }
     if (userId === call.callerId) {
       // 关键：不要把 createOffer/setLocalDescription/action 串在这里 await。
       // 这段一旦挂住（弱网下 POST offer 走 fetch，可能几百毫秒到十秒），
@@ -998,6 +1071,9 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
       if (epoch !== generation) return;
       // 重协商推进后，旧 revision 的信令到达属于正常竞态，丢弃即可。
       if (typeof event.revision === 'number' && event.revision !== revision) return;
+      // 单条信令失败（重复/过期 SDP、候选与描述顺序错位）是重协商的正常产物，
+      // 因此挂断整通电话只会让用户觉得"又断了"。只放行控制类事件的致命错误。
+      if (event.type === 'call_signal') return;
       return fail(error);
     });
     return eventQueue;
@@ -1008,13 +1084,25 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
     const forced = normalizeCallMode(mode);
     if (forced === 'relay' && !turnAvailable) { onError(new Error('call.turnUnavailable')); return; }
     clearTimeout(fallbackTimer);
+    // 切中继走就地重协商：把中继候选补进现有连接，不重建 peer、不动 revision，
+    // 已经建立的声音不会因为一次手动切换而中断。
+    if (forced === 'relay') {
+      call.mode = 'relay'; change();
+      if (await degradeToRelay()) return;
+    }
     await action('restart', { mode: forced }).catch(fail);
   }
   // Inbox WebSocket 重连后调用：手机切后台/锁屏会静默断开 WS，
   // 期间错过的信令不会补发，这里主动把媒体通道拉回来。
   function recover() {
-    if (!call || !peer) return;
+    if (!call) return;
     if (!['connecting', 'connected'].includes(phase)) return;
+    if (!peer) {
+      // 断连期间连 call_negotiate 都错过了：本端没有 peer，本地做不了任何恢复，
+      // 只能请服务端推进一轮协商重新下发。过去这里直接 return，于是永远停在"正在连接"。
+      if (phase === 'connecting') hardRestart();
+      return;
+    }
     const state = (peer.connectionState || '') as string;
     if (state && state !== 'connected' && state !== 'connecting') {
       requestRestart();
@@ -1043,8 +1131,12 @@ export function createVoiceCallClient({ api, userId, onChange, onError,
   // 网络切换（Wi-Fi ↔ 蜂窝、断网恢复）时立刻重建媒体路径，
   // 不等浏览器把旧候选耗到超时——那通常要 10-30 秒，用户早就以为掉线了。
   function onNetworkChange() {
-    if (!call || !peer) return;
+    if (!call) return;
     if (!['connecting', 'connected'].includes(phase)) return;
+    if (!peer) {
+      if (phase === 'connecting') hardRestart();
+      return;
+    }
     if (peer.connectionState === 'connected') { void sampleStats(peer); return; }
     requestRestart();
   }

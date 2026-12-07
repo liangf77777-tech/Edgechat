@@ -26,13 +26,17 @@ export const CALL_HEARTBEAT_MS = 75_000;
 export const CALL_ICE_BATCH_MAX = 24;
 // 首个候选立即发出，其余用这个窗口合批：30ms 在真实网络下也会被感知成"慢半拍"。
 export const CALL_ICE_BATCH_DELAY_MS = 15;
-// 直连判定窗口：到点仍未 connected 就自动降级到中继，而不是挂断。
-// 5 秒是"用户还愿意等"和"再等就是卡在连接中"之间的分界。
-export const CALL_DIRECT_CONNECT_TIMEOUT_MS = 5_000;
+// 直连判定窗口：到点仍未 connected 就把中继候选补进同一条连接（就地 ICE restart），
+// 而不是重建 peer。5 秒太短：移动网络下收集候选 + 6 次信令往返常常就要 5-8 秒，
+// 旧逻辑正好在"快连上"的瞬间把整条连接拆掉重来，于是永远连不上。
+export const CALL_DIRECT_CONNECT_TIMEOUT_MS = 6_000;
 // 中继判定窗口：中继候选少、握手链路长，给它更宽的窗口。
 export const CALL_RELAY_CONNECT_TIMEOUT_MS = 9_000;
 // 纯 P2P（无 TURN 可用）时的判定窗口。
-export const CALL_CONNECT_TIMEOUT_MS = 8_000;
+export const CALL_CONNECT_TIMEOUT_MS = 7_000;
+// 连接窗口总次数：直连 → 中继 → 最后再试一次，之后才判定失败。
+// 总时长上限约 22 秒，仍远小于用户"以为断线"的耐心，但足够跨过一次基站切换。
+export const CALL_CONNECT_STAGE_LIMIT = 3;
 // disconnected 后的观察窗口；仍不恢复就立刻做 in-band ICE restart。
 // 1.2s 足够覆盖基站切换的瞬时中断，又不会让用户听出明显的"断线"。
 export const CALL_ICE_RESTART_DELAY_MS = 1_200;

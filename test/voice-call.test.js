@@ -403,21 +403,58 @@ test('first ICE candidate is sent immediately, the rest are batched', async () =
   } finally { h.client.reset(); }
 });
 
+function inboxSocket(meta) {
+  return { meta, packets: [], code: null,
+    deserializeAttachment() { return this.meta; },
+    send(packet) { this.packets.push(JSON.parse(packet)); },
+    close(code) { this.code = code; } };
+}
+const sessionRow = { results: [{ username: 'bob', session_version: 0, is_admin: 0 }] };
+const sessionEnv = sessions => ({
+  SESSIONS: sessions,
+  DB: { prepare: () => ({ bind: () => ({ all: async () => sessionRow }) }) },
+});
+
 test('expired Inbox sessions receive no SDP, while legacy inboxes keep their chat connection', async () => {
-  const socket = meta => ({ meta, packets: [], code: null, deserializeAttachment() { return this.meta; }, send(packet) { this.packets.push(JSON.parse(packet)); }, close(code) { this.code = code; } });
-  const valid = socket({ userId: 2, token: 'valid' });
-  const expired = socket({ userId: 2, token: 'expired' });
-  const legacy = socket({ userId: 2 });
-  const inbox = new UserInbox({ getWebSockets: () => [valid, expired, legacy] }, {
-    SESSIONS: { get: async token => token === 'valid' ? JSON.stringify({ userId: 2, sessionVersion: 0, isAdmin: false }) : null },
-    DB: { prepare: () => ({ bind: () => ({ all: async () => ({ results: [{ username: 'bob', session_version: 0, is_admin: 0 }] }) }) }) }
-  });
+  const valid = inboxSocket({ userId: 2, token: 'valid' });
+  const expired = inboxSocket({ userId: 2, token: 'expired' });
+  const legacy = inboxSocket({ userId: 2 });
+  const inbox = new UserInbox({ getWebSockets: () => [valid, expired, legacy] }, sessionEnv({
+    get: async token => token === 'valid' ? JSON.stringify({ userId: 2, sessionVersion: 0, isAdmin: false }) : null,
+  }));
   await inbox.broadcastCall({ type: 'call_signal', sdp: 'v=0' });
   assert.equal(valid.packets.length, 1);
   assert.equal(expired.packets.length, 0);
   assert.equal(expired.code, 4401);
   assert.equal(legacy.packets.length, 0);
   assert.equal(legacy.code, null);
+});
+
+test('a transient inbox auth failure never kills the realtime channel', async () => {
+  const flaky = inboxSocket({ userId: 2, token: 'flaky' });
+  let calls = 0;
+  const inbox = new UserInbox({ getWebSockets: () => [flaky] }, sessionEnv({
+    get: async () => { calls += 1; throw new Error('kv hiccup'); },
+  }));
+  // /notify 的调用方是另一通电话的动作；这里抛出去会让"接听"直接返回 5xx。
+  await assert.doesNotReject(() => inbox.broadcastCall({ type: 'call_signal', sdp: 'v=0' }));
+  assert.equal(flaky.code, null, '一次鉴权抖动不能下发 4401（前端收到 4401 就不再重连）');
+  assert.equal(flaky.packets.length, 0, '本轮跳过投递即可，连接保留');
+  assert.equal(calls, 1);
+});
+
+test('call signalling reuses a fresh auth result instead of hitting KV+D1 per event', async () => {
+  const socket = inboxSocket({ userId: 2, token: 'valid' });
+  let validations = 0;
+  const inbox = new UserInbox({ getWebSockets: () => [socket] }, sessionEnv({
+    get: async () => { validations += 1; return JSON.stringify({ userId: 2, sessionVersion: 0, isAdmin: false }); },
+  }));
+  for (const sdp of ['v=0\r\na', 'v=0\r\nb', 'v=0\r\nc']) {
+    await inbox.broadcastCall({ type: 'call_signal', sdp });
+  }
+  assert.equal(socket.packets.length, 3);
+  // 每条信令都查两次 I/O，会把 SDP 与候选的到达时间拖到秒级，正好吃掉 6 秒建连窗口。
+  assert.equal(validations, 1, '一分钟内复用同一份鉴权结果');
 });
 
 test('VoiceCall persists across eviction, arbitrates accept, forwards signals and clears leases', async () => {
@@ -459,4 +496,31 @@ test('VoiceCall persists across eviction, arbitrates accept, forwards signals an
   assert.equal(notifications.at(-1).payload.type, 'call_ended');
   globalThis.fetch = originalFetch;
   database.close();
+});
+
+test('a notification that never arrives must not turn accept into a 5xx', async () => {
+  const SQL = await initSqlJs();
+  const database = new SQL.Database();
+  database.exec(readFileSync(new URL('../worker/schema.sql', import.meta.url), 'utf8'));
+  database.run("INSERT INTO users(id,username,display_name,password_hash,password_salt) VALUES(1,'alice','Alice','h','s'),(2,'bob','Bob','h','s')");
+  database.run("INSERT INTO channels(id,name,kind,dm_key,created_by) VALUES(4,'dm','dm','1:2',1)");
+  database.run('INSERT INTO channel_members(channel_id,user_id) VALUES(4,1),(4,2)');
+  const values = new Map();
+  const storage = { get: async key => values.get(key), put: async (key, value) => values.set(key, structuredClone(value)), delete: async keys => { for (const key of Array.isArray(keys) ? keys : [keys]) values.delete(key); }, setAlarm: async () => {}, deleteAlarm: async () => {} };
+  const env = { DB: createD1Adapter(database), USER_INBOX: { idFromName: name => name, get: () => ({ fetch: async url => {
+    if (new URL(url).pathname === '/notify') throw new Error('inbox unavailable');
+    return Response.json({ ok: true });
+  } }) } };
+  try {
+    const object = new VoiceCall({ storage }, env);
+    const request = (userId, body) => object.fetch(new Request('https://internal/action?roomId=4', { method: 'POST', headers: createVerifiedPrincipalHeaders({ 'Content-Type': 'application/json' }, { userId }), body: JSON.stringify(body) }));
+    assert.equal((await request(1, start)).status, 200);
+    // 投递失败只是"这一条事件没送到"，通话状态机必须照常前进：
+    // 过去这里会 503，客户端收到后直接 fail() → 用户看到"一点接通就断"。
+    assert.equal((await request(2, { type: 'accept', callId, clientId: calleeClient, mode: 'auto' })).status, 200);
+    assert.equal(object.call.phase, 'accepted');
+    assert.equal(object.call.revision, 1);
+  } finally {
+    database.close();
+  }
 });

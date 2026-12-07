@@ -46,7 +46,12 @@ export class VoiceCall {
     const payload = { type, callId: call.id, roomId: call.roomId, callerId: call.callerId,
       calleeId: call.calleeId, callerClient: call.callerClient, calleeClient: call.calleeClient,
       mode: call.mode, revision: call.revision, expiresAt: call.createdAt + CALL_RING_MS, ...extra };
-    await Promise.all((target ? [target] : [call.callerId, call.calleeId]).map(id => notifyUserInbox(this.env, id, payload)));
+    // 投递失败不是状态失败：一次 DO 抖动不能让"接听"本身返回 5xx，
+    // 否则用户看到的就是"点了接通立刻断"。信令丢了由客户端的重协商兜底。
+    await Promise.all((target ? [target] : [call.callerId, call.calleeId]).map(async id => {
+      try { await notifyUserInbox(this.env, id, payload); }
+      catch (error) { console.error('call notify failed', type, id, error instanceof Error ? error.message : String(error)); }
+    }));
   }
   async end(reason: string) {
     const call = this.call;
@@ -68,9 +73,9 @@ export class VoiceCall {
         if (!userId) return errorResponse('未登录', 401);
         const url = new URL(request.url);
         const roomId = Number(url.searchParams.get('roomId'));
-        const access = await authorizeVoiceCall(this.env.DB, roomId, userId);
         if (this.call && callExpired(this.call, Date.now())) await this.end(this.call.phase === 'accepted' && Date.now() >= this.call.createdAt + CALL_MAX_MS ? 'limit' : 'timeout');
         if (url.pathname === '/ice') {
+          // 客户端身份已经能证明归属：这条路径每通电话只走一次，鉴权留在下面按需做。
           if (!this.call || this.call.id !== url.searchParams.get('callId') || this.call.phase !== 'accepted') return errorResponse('通话已结束', 410);
           const client = userId === this.call.callerId ? this.call.callerClient : this.call.calleeClient;
           if (client !== url.searchParams.get('clientId')) return errorResponse('通话已被其他窗口接听', 409);
@@ -80,10 +85,16 @@ export class VoiceCall {
         let action: CallAction;
         try { action = await request.json(); } catch { return errorResponse('无效的通话请求', 400); }
         if (!action || typeof action !== 'object') return errorResponse('无效的通话请求', 400);
+        // 一通电话里 offer/answer/ice/heartbeat 会来十几次，每次都查 3 条 D1
+        // （房间成员 + 拉黑）只会把信令拖慢、把建连窗口吃掉。成员关系与拉黑
+        // 在通话建立时校验一次即可，后续信令由 clientId 绑定身份。
+        const access = !this.call || this.call.id !== action.callId
+          ? await authorizeVoiceCall(this.env.DB, roomId, userId)
+          : null;
         // 不再强制要求 TURN：直连优先，中继只是兜底。缺少中继凭据时通话照常发起，
         // 客户端会在直连失败后按需降级；直接 503 只会让原本能打通的通话打不出去。
         const previous = this.call;
-        const next = nextCallState(previous, action, userId, access.peerId, roomId, Date.now());
+        const next = nextCallState(previous, action, userId, access?.peerId ?? 0, roomId, Date.now());
         if (!next) { await this.end(action.type === 'reject' ? 'rejected' : 'hangup'); return Response.json({ ok: true }); }
         if (['start', 'accept', 'heartbeat'].includes(action.type)) {
           const expiresAt = next.phase === 'ringing' ? next.createdAt + CALL_RING_MS
@@ -108,7 +119,7 @@ export class VoiceCall {
             const warm = this.cachedIceConfig().catch(() => null);
             this.state.waitUntil?.(warm);
           }
-          await this.emit(next, 'call_invite', { users: access.users });
+          await this.emit(next, 'call_invite', { users: access?.users ?? [] });
         }
         else if (action.type === 'accept' || action.type === 'restart') {
           if (next !== previous) {

@@ -77,6 +77,13 @@ export class ChannelRoom {
         this.connections.set(socket, meta);
       }
     }
+    // 心跳直接由运行时应答（不唤醒 DO、不进入 webSocketMessage），
+    // 客户端靠它区分"真的连着"和"看起来连着实际已被中间设备掐断"。
+    try {
+      this.state.setWebSocketAutoResponse?.(new WebSocketRequestResponsePair('{"type":"ping"}', '{"type":"pong"}'));
+    } catch {
+      // 测试替身或旧运行时没有这个 API。
+    }
   }
 
   parsePayload(ws, message) {
@@ -341,6 +348,12 @@ export class ChannelRoom {
   async webSocketMessage(ws, message) {
     const meta = this.connections.get(ws);
     if (!meta) {
+      return;
+    }
+    // 心跳兜底：正常情况下运行时已用 setWebSocketAutoResponse 直接回 pong，
+    // 这里只在旧兼容日期下接住，避免被当成"不支持的消息类型"报错弹给用户。
+    if (typeof message === 'string' && message === '{"type":"ping"}') {
+      try { ws.send('{"type":"pong"}'); } catch { /* 连接已断 */ }
       return;
     }
 

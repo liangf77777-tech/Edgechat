@@ -74,13 +74,17 @@ function harness({ turnAvailable = true, userId = 1 } = {}) {
   const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
   const api = {
     callConfig: async () => ({ turnAvailable }),
-    callIce: async () => ({ iceServers: [{ urls: 'stun:stun.cloudflare.com:3478' }] }),
+    callIce: async () => ({ iceServers: turnAvailable
+      ? [{ urls: 'stun:stun.cloudflare.com:3478' }, { urls: 'turn:turn.cloudflare.com:3478', username: 'u', credential: 'c' }]
+      : [{ urls: 'stun:stun.cloudflare.com:3478' }] }),
     callAction: async (_room, body) => { actions.push(body); },
   };
   const createPeer = config => {
     const peer = {
       config, connectionState: 'new', iceConnectionState: 'new', signalingState: 'stable',
       remoteDescription: null, senders: [], receivers: [], closed: false, params: null,
+      configured: [],
+      setConfiguration(next) { this.configured.push(next); this.config = next; },
       addTrack(next) {
         const sender = {
           track: next, params: { encodings: [{}] },
@@ -122,19 +126,25 @@ async function settle(rounds = 12) {
   for (let index = 0; index < rounds; index += 1) await Promise.resolve();
 }
 
-test('a direct call that never connects downgrades to relay instead of hanging up', async context => {
+test('a direct call that never connects adds relay to the same peer instead of rebuilding it', async context => {
   context.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
   const h = harness({ turnAvailable: true });
   try {
     await h.client.start(room, 'auto');
     await h.client.receive({ ...h.states.at(-1).call, type: 'call_negotiate', callerClient, calleeClient, revision: 1, mode: 'auto' });
     assert.equal(h.peers[0].config.iceTransportPolicy, 'all');
-    // 直连窗口内没连上：主叫自动切中继，不挂断。
-    context.mock.timers.tick(5_000);
+    const offersBefore = h.actions.filter(item => item.type === 'offer').length;
+    // 直连窗口（6s）内没连上：把中继服务器补进同一条连接，就地 ICE restart。
+    context.mock.timers.tick(6_000);
     await settle();
-    const restart = h.actions.find(action => action.type === 'restart');
-    assert.ok(restart, '超时后自动发起中继重协商');
-    assert.equal(restart.mode, 'relay');
+    const peer = h.peers[0];
+    assert.equal(h.peers.length, 1, '不重建 PeerConnection，已收集的候选与 DTLS 都保留');
+    assert.equal(peer.closed, false);
+    assert.ok(peer.configured.length >= 1, '把中继配置热更新进现有连接');
+    assert.ok(peer.configured.at(-1).iceServers.some(server => /^turns?:/.test(String(server.urls))), '新配置里带中继服务器');
+    assert.equal(peer.configured.at(-1).iceTransportPolicy, 'all', '主机/反射候选继续有效，只是多一条中继退路');
+    assert.equal(h.actions.some(item => item.type === 'restart'), false, '不推进 revision，不让两端重建连接');
+    assert.ok(h.actions.filter(item => item.type === 'offer').length > offersBefore, '就地重新协商 ICE');
     assert.equal(h.states.at(-1).call.mode, 'relay');
     assert.equal(h.states.at(-1).phase, 'connecting');
   } finally { h.client.reset(); }
@@ -330,4 +340,36 @@ test('a peer that rejects event handler assignment still answers the call', asyn
       mode: 'auto', revision: 1, callerClient, calleeClient, iceServers: [] });
     assert.equal(actions.some(item => item.type.startsWith('err:')), false);
   } finally { client.reset(); }
+});
+
+test('one broken signal never ends the call', async () => {
+  const h = harness();
+  try {
+    await h.client.start(room, 'auto');
+    await h.client.receive({ ...h.states.at(-1).call, type: 'call_negotiate', callerClient, calleeClient, revision: 1, mode: 'auto' });
+    // 远端 offer 合法，但本端生成 answer 时抛错（内核 OOM、SDP 不兼容）。
+    h.peers[0].createAnswer = async () => { throw new Error('answer failed'); };
+    await h.client.receive({ ...h.states.at(-1).call, type: 'call_signal', revision: 1,
+      signal: { type: 'offer', sdp: AUDIO_SDP } });
+    // 一条信令失败只丢这一条；挂断整通电话会让用户觉得"又断了"。
+    assert.equal(h.actions.some(item => item.type === 'hangup'), false, '不能因为一条坏信令挂断');
+    assert.notEqual(h.states.at(-1).phase, 'idle');
+  } finally { h.client.reset(); }
+});
+
+test('a peer that gathers no candidate at all rebuilds the connection instead of waiting out', async context => {
+  context.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const h = harness({ turnAvailable: false });
+  try {
+    await h.client.start(room, 'auto');
+    await h.client.receive({ ...h.states.at(-1).call, type: 'call_negotiate', callerClient, calleeClient, revision: 1, mode: 'auto' });
+    // 设备/网络不允许 WebRTC（企业策略、VPN、无网络权限的 WebView）：
+    // gathering 结束但零候选，这条连接不可能通，只能换一条重新收集。
+    h.peers[0].iceGatheringState = 'complete';
+    context.mock.timers.tick(6_000);
+    await settle();
+    const restart = h.actions.find(item => item.type === 'restart');
+    assert.ok(restart, '零候选立刻重连，不让用户对着"正在连接"等二十秒');
+    assert.equal(restart.mode, 'auto');
+  } finally { h.client.reset(); }
 });
