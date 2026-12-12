@@ -156,3 +156,34 @@ export async function authorizeMessageRecall(db, principal, kind, roomId) {
 	}
 	return { ...access, siteAdmin: true };
 }
+
+// 按发送者清空整段消息是站点管理员专属的批量管理动作。
+// 与单条删除不同，这里不要求管理员本人是会话成员（后台代管场景），
+// 但仍要求会话存在，并且目标用户确实是该会话成员，
+// 避免把「不存在的成员」当成合法目标去跑一次空更新。
+export async function authorizeSenderPurge(db, principal, kind, roomId, senderId) {
+	const identity = normalizePrincipal(principal);
+	if (!identity || !isSiteAdminPrincipal(principal)) {
+		return { ok: false, reason: ROOM_ACCESS_FAILURE.FORBIDDEN };
+	}
+	if (!isRoomKind(kind)) {
+		return { ok: false, reason: ROOM_ACCESS_FAILURE.INVALID_ROOM };
+	}
+
+	const room = await getChannelById(db, roomId);
+	if (!room || room.kind !== kind) {
+		return { ok: false, reason: ROOM_ACCESS_FAILURE.NOT_FOUND };
+	}
+
+	const numericSenderId = Number(senderId);
+	if (!Number.isInteger(numericSenderId) || numericSenderId <= 0) {
+		return { ok: false, reason: ROOM_ACCESS_FAILURE.FORBIDDEN };
+	}
+
+	const target = await getChannelMembership(db, room.id, numericSenderId);
+	if (!target) {
+		return { ok: false, reason: ROOM_ACCESS_FAILURE.NOT_FOUND };
+	}
+
+	return { ok: true, room, identity, siteAdmin: true, senderId: numericSenderId };
+}
