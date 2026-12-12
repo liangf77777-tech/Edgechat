@@ -4,9 +4,12 @@ import test from "node:test";
 import initSqlJs from "sql.js";
 
 import { createD1Adapter } from "./support/d1.js";
-import { softDeleteSenderMessages } from "../worker/src/data/messages.js";
+import {
+	softDeleteRoomMessages,
+	softDeleteSenderMessages,
+} from "../worker/src/data/messages.js";
 import { createMessagePurge, MessagePurgeError } from "../worker/src/message-purge.js";
-import { authorizeSenderPurge } from "../worker/src/room-access.js";
+import { authorizeRoomPurge, authorizeSenderPurge } from "../worker/src/room-access.js";
 
 const SQL = await initSqlJs();
 const read = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
@@ -130,6 +133,122 @@ test("站点管理员可清空非成员的私聊，且凭据校验与广播包�
 	assert.equal(empty.cleanupPromise, null);
 });
 
+// 单聊窗口的「清空」必须连管理员自己那半边一起删。
+// 只按发送者删会留下「我的消息还在、对方全没了」，这不叫清空会话。
+test("整会话软删除把双方消息一起清掉，且只影响本会话", async () => {
+	const { database, env } = createHarness();
+	database.run(
+		`INSERT INTO uploaded_files (object_key, owner_user_id)
+		 VALUES ('10/bob.png', 3)`,
+	);
+	database.run(
+		`INSERT INTO messages (channel_id, sender_id, content, attachment_key)
+		 VALUES (10, 3, 'bob image', '10/bob.png')`,
+	);
+
+	const result = await softDeleteRoomMessages(env.DB, { channelId: 10 });
+
+	// alice 两条纯文本 + bob 一条纯文本 + alice 语音 + bob 图片 = 5 条
+	assert.equal(result.deleted, 5);
+	assert.deepEqual(result.attachmentKeys.sort(), ["10/bob.png", "10/voice.webm"]);
+	assert.equal(
+		scalar(database, "SELECT COUNT(*) FROM messages WHERE channel_id = 10 AND deleted_at IS NULL"),
+		0,
+	);
+	// 其他会话不受影响。
+	assert.equal(
+		scalar(database, "SELECT COUNT(*) FROM messages WHERE channel_id = 11 AND deleted_at IS NULL"),
+		1,
+	);
+	assert.equal(
+		scalar(database, "SELECT COUNT(*) FROM message_events WHERE channel_id = 10 AND event_type = 'deleted'"),
+		5,
+	);
+
+	// 幂等：第二次没有命中，也不再回报附件。
+	const again = await softDeleteRoomMessages(env.DB, { channelId: 10 });
+	assert.equal(again.deleted, 0);
+	assert.deepEqual(again.attachmentKeys, []);
+});
+
+test("整会话清空要求站点管理员，广播包用 scope=room 表示清空整个列表", async () => {
+	const { database, env, deletedFiles } = createHarness();
+
+	const result = await createMessagePurge()(env, ADMIN_META, { scope: "room" });
+
+	assert.equal(result.scope, "room");
+	assert.equal(result.senderId, null);
+	// alice 两条 + bob 一条 + alice 语音 = 4 条
+	assert.equal(result.deleted, 4);
+	assert.deepEqual(JSON.parse(result.packet), {
+		protocolVersion: 1,
+		type: "messages_purged",
+		scope: "room",
+		deleted: 4,
+	});
+	// 关键：管理员本人的消息也在清理范围内。
+	assert.equal(
+		scalar(database, "SELECT COUNT(*) FROM messages WHERE channel_id = 10 AND deleted_at IS NULL"),
+		0,
+	);
+
+	await result.cleanupPromise;
+	assert.deepEqual(deletedFiles, ["10/voice.webm"]);
+
+	// 省略 senderId 也应当按整会话处理（老客户端不带 scope 字段时不会退化成「只删某人」）。
+	const withoutSender = await createMessagePurge()(env, ADMIN_META, {});
+	assert.equal(withoutSender.scope, "room");
+	assert.equal(withoutSender.deleted, 0);
+});
+
+test("整会话清空拒绝非管理员与不存在的会话", async () => {
+	const { env } = createHarness();
+	const purge = createMessagePurge();
+
+	await assert.rejects(
+		purge(env, { principal: { userId: 2 }, room: { id: 10, kind: "dm" } }, { scope: "room" }),
+		(error) =>
+			error instanceof MessagePurgeError &&
+			error.message === "只有管理员可以清空会话消息" &&
+			error.status === 403,
+	);
+	await assert.rejects(
+		purge(env, { principal: { userId: 1, isSuperAdmin: true }, room: { id: 404, kind: "dm" } }, { scope: "room" }),
+		(error) =>
+			error instanceof MessagePurgeError &&
+			error.message === "会话不存在" &&
+			error.status === 404,
+	);
+});
+
+test("整会话清空鉴权只认站点管理员，kind 与 id 必须匹配", async () => {
+	const { env } = createHarness();
+
+	const admin = await authorizeRoomPurge(env.DB, { userId: 1, isSuperAdmin: true }, "dm", 10);
+	assert.equal(admin.ok, true);
+	assert.equal(admin.siteAdmin, true);
+
+	const wsAdmin = await authorizeRoomPurge(env.DB, { userId: 1, isAdmin: true }, "dm", 10);
+	assert.equal(wsAdmin.ok, true);
+
+	const member = await authorizeRoomPurge(env.DB, { userId: 2 }, "dm", 10);
+	assert.deepEqual(member, { ok: false, reason: "forbidden" });
+
+	assert.deepEqual(
+		await authorizeRoomPurge(env.DB, { userId: 1, isSuperAdmin: true }, "broadcast", 10),
+		{ ok: false, reason: "invalid_room" },
+	);
+	// kind 与真实房间类型不符时不能命中：防止用 dm 的 id 清掉同名私群。
+	assert.deepEqual(
+		await authorizeRoomPurge(env.DB, { userId: 1, isSuperAdmin: true }, "dm", 11),
+		{ ok: false, reason: "not_found" },
+	);
+	assert.deepEqual(
+		await authorizeRoomPurge(env.DB, { userId: 1, isSuperAdmin: true }, "dm", 404),
+		{ ok: false, reason: "not_found" },
+	);
+});
+
 test("清空成员消息向客户端收敛无效目标、越权与不在会话三种错误", async () => {
 	const { env } = createHarness();
 	const purge = createMessagePurge();
@@ -195,7 +314,11 @@ test("前端在管理员席位开放清空入口，并按发送者回收本地�
 	assert.match(chatPage, /const result = await purgeSenderMessages\(senderId\);/);
 	assert.match(chatPage, /if \(!result\.viaSocket\) \{[\s\S]{0,120}await loadMessages\(\);/);
 	assert.match(chatPage, /v-if="activeRoom\.kind === 'dm' && isSiteAdmin && activeRoom\.otherUser"/);
-	assert.match(chatPage, /@click="purgeMemberMessages\(activeRoom\.otherUser\)"/);
+	// 单聊头部的按钮必须清整个会话（双方），而不是只清对方。
+	assert.match(chatPage, /async function purgeConversationMessages\(\)/);
+	assert.match(chatPage, /const result = await purgeRoomMessages\(\);/);
+	assert.match(chatPage, /t\('chat\.purgeConversationConfirm', \{ name \}\)/);
+	assert.match(chatPage, /@click="purgeConversationMessages"/);
 	assert.match(chatPage, /:can-purge="isSiteAdmin"/);
 	assert.match(chatPage, /@purge-member-messages="purgeMemberMessages"/);
 
@@ -209,11 +332,17 @@ test("前端在管理员席位开放清空入口，并按发送者回收本地�
 	assert.match(room, /payload\.type === "messages_purged"/);
 	assert.match(room, /Number\(message\.sender\?\.id\) === purgedSenderId/);
 	assert.match(room, /type: "purge_sender_messages", senderId: targetId/);
+	assert.match(room, /type: "purge_sender_messages", scope: "room"/);
 	assert.match(room, /api\.purgeSenderMessages\(room\.kind, room\.id, targetId\)/);
+	assert.match(room, /api\.purgeRoomMessages\(room\.kind, room\.id\)/);
+	// 整会话事件要把本地列表整体清空，不能按 sender 过滤。
+	assert.match(room, /if \(wholeRoom\) \{\n\t+messages\.value = \[\];/);
+	assert.match(room, /purgeRoomMessages,$/m);
 
 	const api = read("frontend/src/api.js");
 	assert.match(api, /purgeSenderMessages\(kind, roomId, senderId\)/);
 	assert.match(api, /\/v1\/rooms\/\$\{encodeURIComponent\(kind\)\}\/\$\{Number\(roomId\)\}\/messages\?\$\{query\.toString\(\)\}/);
+	assert.match(api, /purgeRoomMessages\(kind, roomId\)/);
 	assert.match(api, /\{ method: 'DELETE' \}/);
 });
 
@@ -230,7 +359,9 @@ test("服务端在 WS 与 REST 两条入口复用同一清空链路并广播合�
 
 	const v1 = read("worker/src/api/v1.js");
 	assert.match(v1, /app\.delete\('\/api\/v1\/rooms\/:kind\/:id\/messages'/);
-	assert.match(v1, /action: \{ type: 'purge_sender_messages', senderId \}/);
+	// senderId 变成可选：不带就是清空整个会话。
+	assert.match(v1, /const action = \{ type: 'purge_sender_messages' \};/);
+	assert.match(v1, /action\.senderId = senderId;/);
 	assert.match(v1, /senderId 无效/);
 
 	const schema = read("worker/schema.sql");
@@ -251,11 +382,14 @@ test("清空入口默认就是危险色，触屏设备也能认出来", () => {
 test("房间 WS 通时也要拿到真实清空条数，否则空结果永远静默", () => {
 	const room = read("frontend/src/composables/useChatRoom.js");
 	assert.match(room, /let pendingPurgeAck = null;/);
-	assert.match(room, /function waitForPurgeAck\(senderId, timeoutMs = 1500\)/);
+	// 挂起点必须带 scope：整会话回执不能被成员级挂起点误吞，反之亦然。
+	assert.match(room, /function waitForPurgeAck\(scope, senderId, timeoutMs = 1500\)/);
+	assert.match(room, /pendingPurgeAck\?\.scope === scope/);
+	assert.match(room, /pendingPurgeAck\.scope === "room"/);
 	assert.match(room, /pendingPurgeAck\.senderId === purgedSenderId/);
 	assert.match(room, /deleted: Number\(payload\.deleted \|\| 0\),/);
 	// 回执超时不重发请求，只回报 null，避免重复打库。
-	assert.match(room, /ack \|\| \{ ok: true, viaSocket: true, deleted: null \}/);
+	assert.match(room, /ack \|\| \{ ok: true, viaSocket: true, deleted: null, scope \}/);
 
 	const chatPage = read("frontend/src/pages/ChatPage.vue");
 	assert.match(chatPage, /if \(result\.deleted === 0\) \{/);
@@ -267,6 +401,10 @@ test("三语文案都覆盖清空入口、确认与空结果提示", () => {
 		"chat.purgeMemberMessagesShort",
 		"chat.purgeMemberMessagesConfirm",
 		"chat.purgeMemberMessagesEmpty",
+		"chat.purgeConversation",
+		"chat.purgeConversationShort",
+		"chat.purgeConversationConfirm",
+		"chat.purgeConversationEmpty",
 	];
 	for (const locale of ["en-US", "zh-CN", "zh-TW"]) {
 		const source = read(`frontend/src/locales/${locale}.js`);
@@ -278,5 +416,10 @@ test("三语文案都覆盖清空入口、确认与空结果提示", () => {
 	assert.match(
 		read("frontend/src/locales/zh-CN.js"),
 		/'chat\.purgeMemberMessagesConfirm': '[^']*双方都将看不到[^']*无法恢复[^']*'/,
+	);
+	// 整会话清空必须明说「包括你自己发的」，否则用户会以为只清对方。
+	assert.match(
+		read("frontend/src/locales/zh-CN.js"),
+		/'chat\.purgeConversationConfirm': '[^']*双方的全部消息[^']*包括你自己发的[^']*无法恢复[^']*'/,
 	);
 });

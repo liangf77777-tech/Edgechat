@@ -183,6 +183,7 @@ const {
   messagesEl,
 	  loadMessages, activateRoom, deactivateRoom, pauseRoom, disconnectSocket, sendMessage, sendVoiceMessage, deleteMessage, recallMessage,
 	  purgeSenderMessages,
+	  purgeRoomMessages,
 	  pinMessage, unpinMessage, revealPinnedMessage,
 	  revealMessage,
   uploadAttachment, clearAttachment, retryAttachment, retryMessage, loadOlder
@@ -472,6 +473,25 @@ function confirmDeleteMessage() {
     return;
   }
   deleteMessage(message.id);
+}
+
+// 站点管理员在单聊窗口一键清空整个会话：双方的消息一起消失。
+// 只按发送者删会把管理员自己那半边留在时间线上，等于没清干净。
+async function purgeConversationMessages() {
+  const other = activeRoom.value?.otherUser;
+  const name = other?.displayName || other?.alias || other?.username || '';
+  if (!window.confirm(t('chat.purgeConversationConfirm', { name }))) return;
+
+  const result = await purgeRoomMessages();
+  if (!result?.ok) return;
+  // 走 REST 兜底收不到房间广播，主动拉一次历史让界面立即收敛。
+  if (!result.viaSocket) {
+    await loadMessages();
+  }
+  // deleted 为 null 表示 WS 已发出但回执超时，列表会由广播或重连补齐，此时不误报「没有消息」。
+  if (result.deleted === 0) {
+    error.value = t('chat.purgeConversationEmpty');
+  }
 }
 
 // 站点管理员在会话窗口一键清空某个成员的全部消息（双向、含附件）。
@@ -858,12 +878,12 @@ watch(
               v-if="activeRoom.kind === 'dm' && isSiteAdmin && activeRoom.otherUser"
               type="button"
               class="chat-header__button chat-header__button--danger chat-header__button--purge"
-              :title="t('chat.purgeMemberMessages')"
-              :aria-label="t('chat.purgeMemberMessages')"
-              @click="purgeMemberMessages(activeRoom.otherUser)"
+              :title="t('chat.purgeConversation')"
+              :aria-label="t('chat.purgeConversation')"
+              @click="purgeConversationMessages"
             >
               <Trash2 :size="19" aria-hidden="true" />
-              <span>{{ t('chat.purgeMemberMessagesShort') }}</span>
+              <span>{{ t('chat.purgeConversationShort') }}</span>
             </button>
             <button
               type="button"

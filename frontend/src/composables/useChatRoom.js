@@ -234,24 +234,42 @@ export function useChatRoom({
 			if (Number(pinnedMessage.value?.id) === messageId) pinnedMessage.value = null;
 		}
 		if (payload.type === "messages_purged") {
-			// 管理员按成员批量双向删除：本地一次性摘掉该成员的全部消息，
-			// 引用它们的消息降级成「引用已删除」，与服务端逐行 deleted 事件的收敛结果一致。
-			const purgedSenderId = Number(payload.senderId);
+			// 两种范围：scope==='room' 清空整个会话（单聊里双方记录一起消失），
+			// 否则只摘掉指定发送者的消息，引用它们的消息降级成「引用已删除」，
+			// 与服务端逐行 deleted 事件的收敛结果一致。
+			const wholeRoom =
+				payload.scope === "room" ||
+				payload.senderId === undefined ||
+				payload.senderId === null;
+			const purgedSenderId = wholeRoom ? null : Number(payload.senderId);
 			const removedIds = new Set(
 				messages.value
-					.filter((message) => Number(message.sender?.id) === purgedSenderId)
+					.filter(
+						(message) =>
+							wholeRoom || Number(message.sender?.id) === purgedSenderId,
+					)
 					.map((message) => Number(message.id)),
 			);
-			messages.value = messages.value
-				.filter((message) => !removedIds.has(Number(message.id)))
-				.map((message) => {
-					const replyId = Number(message.replyToMessageId);
-					return removedIds.has(replyId)
-						? { ...message, replyTo: { id: replyId, deleted: true } }
-						: message;
-				});
-			if (removedIds.has(Number(pinnedMessage.value?.id))) pinnedMessage.value = null;
-			if (pendingPurgeAck && pendingPurgeAck.senderId === purgedSenderId) {
+			if (wholeRoom) {
+				messages.value = [];
+				pinnedMessage.value = null;
+			} else {
+				messages.value = messages.value
+					.filter((message) => !removedIds.has(Number(message.id)))
+					.map((message) => {
+						const replyId = Number(message.replyToMessageId);
+						return removedIds.has(replyId)
+							? { ...message, replyTo: { id: replyId, deleted: true } }
+							: message;
+					});
+				if (removedIds.has(Number(pinnedMessage.value?.id))) pinnedMessage.value = null;
+			}
+			const ackMatches =
+				pendingPurgeAck &&
+				(pendingPurgeAck.scope === "room"
+					? wholeRoom
+					: !wholeRoom && pendingPurgeAck.senderId === purgedSenderId);
+			if (ackMatches) {
 				const ack = pendingPurgeAck;
 				pendingPurgeAck = null;
 				ack.resolve({
@@ -597,17 +615,23 @@ export function useChatRoom({
 		);
 	}
 
-	// 管理员按成员批量双向删除：优先走房间 WS（与单条删除同一条链路，能即时广播），
+	// 管理员批量双向删除：优先走房间 WS（与单条删除同一条链路，能即时广播），
 	// WS 未就绪时退回 REST，避免管理员因为实时通道抖动而无法执行管理动作。
 	// 等自己触发的那条 messages_purged 回来。超时返回 null：不重发请求（服务端已经执行完，
 	// 重发只会多打一次数据库），交给下一次 /sync 或重连补齐。
-	function waitForPurgeAck(senderId, timeoutMs = 1500) {
+	function waitForPurgeAck(scope, senderId, timeoutMs = 1500) {
 		return new Promise((resolve) => {
 			const timer = setTimeout(() => {
-				if (pendingPurgeAck?.senderId === senderId) pendingPurgeAck = null;
+				if (
+					pendingPurgeAck?.scope === scope &&
+					pendingPurgeAck?.senderId === senderId
+				) {
+					pendingPurgeAck = null;
+				}
 				resolve(null);
 			}, timeoutMs);
 			pendingPurgeAck = {
+				scope,
 				senderId,
 				resolve(value) {
 					clearTimeout(timer);
@@ -617,32 +641,58 @@ export function useChatRoom({
 		});
 	}
 
-	async function purgeSenderMessages(senderId) {
+	// scope === 'room'   清空整个会话（单聊里双方记录一起删，不只是对方的）
+	// scope === 'sender' 只清某个成员在本会话内的消息（群成员面板用）
+	async function requestPurge(scope, senderId = null) {
 		const room = activeRoom.value;
-		const targetId = Number(senderId);
-		if (!room || !Number.isInteger(targetId) || targetId <= 0) return { ok: false, deleted: 0 };
+		const targetId = scope === "sender" ? Number(senderId) : null;
+		if (!room) return { ok: false, deleted: 0 };
+		if (scope === "sender" && (!Number.isInteger(targetId) || targetId <= 0)) {
+			return { ok: false, deleted: 0 };
+		}
 
 		const key = roomKey(room);
 		error.value = "";
 		if (key && roomSession.isOpenFor(key)) {
 			const sent = roomSession.send(
-				JSON.stringify({ type: "purge_sender_messages", senderId: targetId }),
+				JSON.stringify(
+					scope === "sender"
+						? { type: "purge_sender_messages", senderId: targetId }
+						: { type: "purge_sender_messages", scope: "room" },
+				),
 				key,
 			);
 			if (sent) {
-				// 广播同时负责把本地列表里的该成员消息摘掉，这里只等条数用于反馈。
-				const ack = await waitForPurgeAck(targetId);
-				return ack || { ok: true, viaSocket: true, deleted: null };
+				// 广播同时负责把本地列表里对应的消息摘掉，这里只等条数用于反馈。
+				const ack = await waitForPurgeAck(scope, targetId);
+				return ack || { ok: true, viaSocket: true, deleted: null, scope };
 			}
 		}
 
 		try {
-			const result = await api.purgeSenderMessages(room.kind, room.id, targetId);
-			return { ok: true, viaSocket: false, deleted: Number(result?.deleted || 0) };
+			const result =
+				scope === "sender"
+					? await api.purgeSenderMessages(room.kind, room.id, targetId)
+					: await api.purgeRoomMessages(room.kind, room.id);
+			return {
+				ok: true,
+				viaSocket: false,
+				deleted: Number(result?.deleted || 0),
+				scope,
+			};
 		} catch (cause) {
 			error.value = localizeErrorMessage(cause?.message || String(cause));
 			return { ok: false, deleted: 0 };
 		}
+	}
+
+	function purgeSenderMessages(senderId) {
+		return requestPurge("sender", senderId);
+	}
+
+	// 清空整个会话：管理员打开单聊窗口时用这个，否则只会删掉对方那半边。
+	function purgeRoomMessages() {
+		return requestPurge("room");
 	}
 
 	async function revealMessage(messageId) {
@@ -753,6 +803,7 @@ export function useChatRoom({
 		deleteMessage,
 		recallMessage,
 		purgeSenderMessages,
+		purgeRoomMessages,
 		pinMessage,
 		unpinMessage,
 		revealMessage,

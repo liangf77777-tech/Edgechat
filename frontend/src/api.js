@@ -275,6 +275,13 @@ export default {
       { method: 'DELETE' }
     );
   },
+  // 不带 senderId 即清空整个会话：单聊里双方消息一起消失。
+  purgeRoomMessages(kind, roomId) {
+    return request(
+      `/v1/rooms/${encodeURIComponent(kind)}/${Number(roomId)}/messages`,
+      { method: 'DELETE' }
+    );
+  },
   markRoomRead(kind, roomId, messageId) {
     return request('/messages/read', {
       method: 'POST',
