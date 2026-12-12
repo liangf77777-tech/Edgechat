@@ -422,6 +422,43 @@ export async function softDeleteMessage(db, { channelId, messageId }) {
 	return Number(result.meta?.changes || 0) > 0;
 }
 
+// 管理员按「发送者」批量双向删除：一次性把该成员在本会话内仍然存活的消息全部软删除。
+// 先取附件 key 再更新，避免更新后查不到 attachment_key 而漏掉 R2 回收。
+// 触发器会逐行写 message_events（deleted）并清掉 channel_pins，
+// 所以同步游标与置顶状态自动收敛，不需要在这里额外维护。
+export async function softDeleteSenderMessages(db, { channelId, senderId }) {
+	const { results } = await db
+		.prepare(
+			`SELECT DISTINCT attachment_key
+			 FROM messages
+			 WHERE channel_id = ?
+			   AND sender_id = ?
+			   AND deleted_at IS NULL
+			   AND attachment_key IS NOT NULL`,
+		)
+		.bind(Number(channelId), Number(senderId))
+		.all();
+	const attachmentKeys = results
+		.map((row) => row.attachment_key)
+		.filter(Boolean);
+
+	const result = await db
+		.prepare(
+			`UPDATE messages
+			 SET deleted_at = CURRENT_TIMESTAMP
+			 WHERE channel_id = ?
+			   AND sender_id = ?
+			   AND deleted_at IS NULL`,
+		)
+		.bind(Number(channelId), Number(senderId))
+		.run();
+
+	return {
+		deleted: Number(result.meta?.changes || 0),
+		attachmentKeys,
+	};
+}
+
 export async function recallMessage(db, { channelId, messageId, recalledBy }) {
 	const result = await db
 		.prepare(
