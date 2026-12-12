@@ -49,6 +49,9 @@ export function useChatRoom({
 	let snapshotReady = false;
 	let sessionGeneration = 0;
 	let disposed = false;
+	// 等待 messages_purged 广播回执的挂起点：管理员点「清空」后需要拿到真实删除条数，
+	// 否则「该成员没有消息」这种结果在房间 WS 通的情况下永远是静默的。
+	let pendingPurgeAck = null;
 
 	function invalidateReads() {
 		messageLoadGeneration += 1;
@@ -230,6 +233,34 @@ export function useChatRoom({
 					: message);
 			if (Number(pinnedMessage.value?.id) === messageId) pinnedMessage.value = null;
 		}
+		if (payload.type === "messages_purged") {
+			// 管理员按成员批量双向删除：本地一次性摘掉该成员的全部消息，
+			// 引用它们的消息降级成「引用已删除」，与服务端逐行 deleted 事件的收敛结果一致。
+			const purgedSenderId = Number(payload.senderId);
+			const removedIds = new Set(
+				messages.value
+					.filter((message) => Number(message.sender?.id) === purgedSenderId)
+					.map((message) => Number(message.id)),
+			);
+			messages.value = messages.value
+				.filter((message) => !removedIds.has(Number(message.id)))
+				.map((message) => {
+					const replyId = Number(message.replyToMessageId);
+					return removedIds.has(replyId)
+						? { ...message, replyTo: { id: replyId, deleted: true } }
+						: message;
+				});
+			if (removedIds.has(Number(pinnedMessage.value?.id))) pinnedMessage.value = null;
+			if (pendingPurgeAck && pendingPurgeAck.senderId === purgedSenderId) {
+				const ack = pendingPurgeAck;
+				pendingPurgeAck = null;
+				ack.resolve({
+					ok: true,
+					viaSocket: true,
+					deleted: Number(payload.deleted || 0),
+				});
+			}
+		}
 		if (payload.type === "message_pinned" && payload.message) {
 			pinnedMessage.value = payload.message;
 		}
@@ -301,7 +332,7 @@ export function useChatRoom({
 			if (connection?.key !== roomKey()) {
 				return;
 			}
-			if (["message", "message_deleted", "message_recalled", "message_pinned", "message_unpinned"].includes(payload.type)) {
+			if (["message", "message_deleted", "message_recalled", "messages_purged", "message_pinned", "message_unpinned"].includes(payload.type)) {
 				for (const read of historyReads) read.events.push(payload);
 				applyMessageEvent(payload);
 			}
@@ -566,6 +597,54 @@ export function useChatRoom({
 		);
 	}
 
+	// 管理员按成员批量双向删除：优先走房间 WS（与单条删除同一条链路，能即时广播），
+	// WS 未就绪时退回 REST，避免管理员因为实时通道抖动而无法执行管理动作。
+	// 等自己触发的那条 messages_purged 回来。超时返回 null：不重发请求（服务端已经执行完，
+	// 重发只会多打一次数据库），交给下一次 /sync 或重连补齐。
+	function waitForPurgeAck(senderId, timeoutMs = 1500) {
+		return new Promise((resolve) => {
+			const timer = setTimeout(() => {
+				if (pendingPurgeAck?.senderId === senderId) pendingPurgeAck = null;
+				resolve(null);
+			}, timeoutMs);
+			pendingPurgeAck = {
+				senderId,
+				resolve(value) {
+					clearTimeout(timer);
+					resolve(value);
+				},
+			};
+		});
+	}
+
+	async function purgeSenderMessages(senderId) {
+		const room = activeRoom.value;
+		const targetId = Number(senderId);
+		if (!room || !Number.isInteger(targetId) || targetId <= 0) return { ok: false, deleted: 0 };
+
+		const key = roomKey(room);
+		error.value = "";
+		if (key && roomSession.isOpenFor(key)) {
+			const sent = roomSession.send(
+				JSON.stringify({ type: "purge_sender_messages", senderId: targetId }),
+				key,
+			);
+			if (sent) {
+				// 广播同时负责把本地列表里的该成员消息摘掉，这里只等条数用于反馈。
+				const ack = await waitForPurgeAck(targetId);
+				return ack || { ok: true, viaSocket: true, deleted: null };
+			}
+		}
+
+		try {
+			const result = await api.purgeSenderMessages(room.kind, room.id, targetId);
+			return { ok: true, viaSocket: false, deleted: Number(result?.deleted || 0) };
+		} catch (cause) {
+			error.value = localizeErrorMessage(cause?.message || String(cause));
+			return { ok: false, deleted: 0 };
+		}
+	}
+
 	async function revealMessage(messageId) {
 		const targetId = Number(messageId);
 		const key = roomKey();
@@ -635,6 +714,12 @@ export function useChatRoom({
 
 	function dispose() {
 		disposed = true;
+		// 未回执的等待点必须放掉，否则等待中的 purge 调用会挂到超时才返回。
+		if (pendingPurgeAck) {
+			const pending = pendingPurgeAck;
+			pendingPurgeAck = null;
+			pending.resolve({ ok: true, viaSocket: true, deleted: null });
+		}
 		stopSessionWatch();
 		stopAttachmentWatch();
 		stopMessagesWatch();
@@ -667,6 +752,7 @@ export function useChatRoom({
 		sendVoiceMessage,
 		deleteMessage,
 		recallMessage,
+		purgeSenderMessages,
 		pinMessage,
 		unpinMessage,
 		revealMessage,

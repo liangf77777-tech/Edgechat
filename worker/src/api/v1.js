@@ -252,6 +252,21 @@ export function registerV1Routes(app) {
     });
   });
 
+  // 管理员一键清空某成员在本会话内的全部消息。
+  // 走房间 DO 的 client-action，保证广播与附件回收和单条删除完全同一条链路。
+  app.delete('/api/v1/rooms/:kind/:id/messages', authMiddleware, async (c) => {
+    const { session, room } = await requireRoom(c);
+    const senderId = Number(c.req.query('senderId'));
+    if (!Number.isInteger(senderId) || senderId <= 0) {
+      throw new ApiError('senderId 无效', 400, 'sender_id_invalid');
+    }
+    return submitClientRoomAction(c.env, {
+      room,
+      principal: session,
+      action: { type: 'purge_sender_messages', senderId }
+    });
+  });
+
   app.post('/api/v1/rooms/:kind/:id/read', authMiddleware, async (c) => {
     const { session, roomId } = await requireRoom(c);
     const payload = await parseJsonRequest(c.req.raw);
