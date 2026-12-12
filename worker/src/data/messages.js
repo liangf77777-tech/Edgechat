@@ -422,25 +422,34 @@ export async function softDeleteMessage(db, { channelId, messageId }) {
 	return Number(result.meta?.changes || 0) > 0;
 }
 
-// 管理员按「发送者」批量双向删除：一次性把该成员在本会话内仍然存活的消息全部软删除。
 // 先取附件 key 再更新，避免更新后查不到 attachment_key 而漏掉 R2 回收。
 // 触发器会逐行写 message_events（deleted）并清掉 channel_pins，
 // 所以同步游标与置顶状态自动收敛，不需要在这里额外维护。
-export async function softDeleteSenderMessages(db, { channelId, senderId }) {
+async function collectAttachmentKeys(db, channelId, senderId = null) {
+	const filters = [
+		"channel_id = ?",
+		"deleted_at IS NULL",
+		"attachment_key IS NOT NULL",
+	];
+	const binds = [Number(channelId)];
+	if (senderId !== null) {
+		filters.push("sender_id = ?");
+		binds.push(Number(senderId));
+	}
 	const { results } = await db
 		.prepare(
 			`SELECT DISTINCT attachment_key
 			 FROM messages
-			 WHERE channel_id = ?
-			   AND sender_id = ?
-			   AND deleted_at IS NULL
-			   AND attachment_key IS NOT NULL`,
+			 WHERE ${filters.join(" AND ")}`,
 		)
-		.bind(Number(channelId), Number(senderId))
+		.bind(...binds)
 		.all();
-	const attachmentKeys = results
-		.map((row) => row.attachment_key)
-		.filter(Boolean);
+	return results.map((row) => row.attachment_key).filter(Boolean);
+}
+
+// 管理员按「发送者」批量双向删除：一次性把该成员在本会话内仍然存活的消息全部软删除。
+export async function softDeleteSenderMessages(db, { channelId, senderId }) {
+	const attachmentKeys = await collectAttachmentKeys(db, channelId, senderId);
 
 	const result = await db
 		.prepare(
@@ -451,6 +460,28 @@ export async function softDeleteSenderMessages(db, { channelId, senderId }) {
 			   AND deleted_at IS NULL`,
 		)
 		.bind(Number(channelId), Number(senderId))
+		.run();
+
+	return {
+		deleted: Number(result.meta?.changes || 0),
+		attachmentKeys,
+	};
+}
+
+// 管理员清空「整个会话」：双方（乃至群内全部成员）的消息一起消失。
+// 单聊里没有第三个人，所以这一步等价于把两个人的记录全部抹掉 ——
+// 只删对方、自己那半还在，等于没清干净。
+export async function softDeleteRoomMessages(db, { channelId }) {
+	const attachmentKeys = await collectAttachmentKeys(db, channelId, null);
+
+	const result = await db
+		.prepare(
+			`UPDATE messages
+			 SET deleted_at = CURRENT_TIMESTAMP
+			 WHERE channel_id = ?
+			   AND deleted_at IS NULL`,
+		)
+		.bind(Number(channelId))
 		.run();
 
 	return {
