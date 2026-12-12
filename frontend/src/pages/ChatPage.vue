@@ -1,5 +1,5 @@
 <script setup>
-import { ArrowLeft, Ban, Bell, BellOff, ContactRound, Menu, MessageCircle, Phone, Settings, UsersRound, Volume2, VolumeX } from '@lucide/vue';
+import { ArrowLeft, Ban, Bell, BellOff, ContactRound, Menu, MessageCircle, Phone, Settings, Trash2, UsersRound, Volume2, VolumeX } from '@lucide/vue';
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
@@ -182,6 +182,7 @@ const {
   messages, pinnedMessage, highlightedMessageId, loading, refreshing, refreshFailed, wsStatus, composerText, pendingAttachments, sending,
   messagesEl,
 	  loadMessages, activateRoom, deactivateRoom, pauseRoom, disconnectSocket, sendMessage, sendVoiceMessage, deleteMessage, recallMessage,
+	  purgeSenderMessages,
 	  pinMessage, unpinMessage, revealPinnedMessage,
 	  revealMessage,
   uploadAttachment, clearAttachment, retryAttachment, retryMessage, loadOlder
@@ -471,6 +472,27 @@ function confirmDeleteMessage() {
     return;
   }
   deleteMessage(message.id);
+}
+
+// 站点管理员在会话窗口一键清空某个成员的全部消息（双向、含附件）。
+// 目标既可能来自 DM 头部的对方账号，也可能来自群成员面板里的某一行成员。
+async function purgeMemberMessages(target) {
+  const senderId = Number(target?.id);
+  if (!Number.isInteger(senderId) || senderId <= 0) return;
+  const name = target.displayName || target.alias || target.username || String(senderId);
+  if (!window.confirm(t('chat.purgeMemberMessagesConfirm', { name }))) return;
+
+  const result = await purgeSenderMessages(senderId);
+  if (!result?.ok) return;
+  // 走 WS 时结果由 messages_purged 广播回收；走 REST 兜底收不到房间广播，
+  // 这里主动拉一次历史，保证即使实时通道抖动，界面也立即收敛。
+  if (!result.viaSocket) {
+    await loadMessages();
+  }
+  // deleted 为 null 表示 WS 已发出但回执超时，列表会由广播或重连补齐，此时不误报「没有消息」。
+  if (result.deleted === 0) {
+    error.value = t('chat.purgeMemberMessagesEmpty');
+  }
 }
 
 function confirmRecallMessage() {
@@ -833,6 +855,17 @@ watch(
               <span>{{ activeDmBlockedByMe ? t('chat.unblock') : t('chat.block') }}</span>
             </button>
             <button
+              v-if="activeRoom.kind === 'dm' && isSiteAdmin && activeRoom.otherUser"
+              type="button"
+              class="chat-header__button chat-header__button--danger chat-header__button--purge"
+              :title="t('chat.purgeMemberMessages')"
+              :aria-label="t('chat.purgeMemberMessages')"
+              @click="purgeMemberMessages(activeRoom.otherUser)"
+            >
+              <Trash2 :size="19" aria-hidden="true" />
+              <span>{{ t('chat.purgeMemberMessagesShort') }}</span>
+            </button>
+            <button
               type="button"
               class="chat-header__button"
               :class="{ 'chat-header__button--active': activeRoomMuted }"
@@ -967,6 +1000,7 @@ watch(
           :members="groupMembers"
           :loading="memberLoading"
           :can-manage="canManageActiveRoom"
+          :can-purge="isSiteAdmin"
           :invite-user-id="inviteUserId"
           :available-invite-users="availableInviteUsers"
           :invite-submitting="inviteSubmitting"
@@ -974,6 +1008,7 @@ watch(
           @update:invite-user-id="inviteUserId = $event"
           @invite="inviteMember"
           @remove-member="removeMember"
+          @purge-member-messages="purgeMemberMessages"
           @open-profile="openLocalUserProfile"
           @delete-group="deleteGroup"
         />
@@ -1449,6 +1484,21 @@ watch(
   color: var(--chat-danger);
 }
 
+/* 清空成员消息是不可逆的破坏性动作，必须在默认状态就能认出来。
+   --danger 只挂在 :hover 上，触屏没有 hover，手机上会退化成一个灰色图标。 */
+.chat-header__button--purge {
+  border-color: var(--chat-danger);
+  background: var(--chat-danger-soft);
+  color: var(--chat-danger);
+}
+
+.chat-header__button--purge:hover,
+.chat-header__button--purge:active {
+  background: var(--chat-danger);
+  border-color: var(--chat-danger);
+  color: #fff;
+}
+
 .chat-header__button:disabled {
   cursor: wait;
   opacity: 0.55;
@@ -1768,6 +1818,15 @@ watch(
 
   .chat-header__button span {
     display: none;
+  }
+
+  /* 移动端 .chat-header__button 会统一抹掉边框与底色，这里必须重新给清空按钮上色，
+     否则只剩一个和静音、拉黑长得一样的灰色图标，管理员根本认不出这是破坏性操作。 */
+  .chat-header__button--purge {
+    border: 1px solid var(--chat-danger);
+    border-radius: 50%;
+    background: var(--chat-danger-soft);
+    color: var(--chat-danger);
   }
 
   .chat-header__status {
