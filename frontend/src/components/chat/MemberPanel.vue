@@ -24,6 +24,10 @@ defineProps({
     type: Boolean,
     default: false
   },
+  canPurge: {
+    type: Boolean,
+    default: false
+  },
   inviteUserId: {
     type: String,
     default: ''
@@ -38,7 +42,7 @@ defineProps({
   }
 });
 
-const emit = defineEmits(['close', 'update:inviteUserId', 'invite', 'remove-member', 'delete-group', 'open-profile']);
+const emit = defineEmits(['close', 'update:inviteUserId', 'invite', 'remove-member', 'delete-group', 'open-profile', 'purge-member-messages']);
 </script>
 
 <template>
@@ -76,6 +80,15 @@ const emit = defineEmits(['close', 'update:inviteUserId', 'invite', 'remove-memb
           <UiBadge :variant="member.role === 'owner' ? 'warm' : 'secondary'">
             {{ member.role === 'owner' ? t('members.owner') : t('members.member') }}
           </UiBadge>
+          <UiButton
+            v-if="canPurge"
+            variant="destructive"
+            size="sm"
+            :title="t('chat.purgeMemberMessages')"
+            @click="emit('purge-member-messages', member)"
+          >
+            {{ t('chat.purgeMemberMessages') }}
+          </UiButton>
           <UiButton
 			v-if="canManage && !room.isGeneral && member.role !== 'owner'"
             variant="secondary"
