@@ -187,3 +187,23 @@ export async function authorizeSenderPurge(db, principal, kind, roomId, senderId
 
 	return { ok: true, room, identity, siteAdmin: true, senderId: numericSenderId };
 }
+
+// 清空「整个会话」同样只认站点管理员，但不需要指定目标成员：
+// 单聊里就是双方的全部记录一起消失，群聊里则是整群消息归零。
+// 会话必须存在且 kind 匹配，避免用错 id 命中别的房间。
+export async function authorizeRoomPurge(db, principal, kind, roomId) {
+	const identity = normalizePrincipal(principal);
+	if (!identity || !isSiteAdminPrincipal(principal)) {
+		return { ok: false, reason: ROOM_ACCESS_FAILURE.FORBIDDEN };
+	}
+	if (!isRoomKind(kind)) {
+		return { ok: false, reason: ROOM_ACCESS_FAILURE.INVALID_ROOM };
+	}
+
+	const room = await getChannelById(db, roomId);
+	if (!room || room.kind !== kind) {
+		return { ok: false, reason: ROOM_ACCESS_FAILURE.NOT_FOUND };
+	}
+
+	return { ok: true, room, identity, siteAdmin: true };
+}
