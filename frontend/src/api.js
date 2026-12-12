@@ -267,6 +267,14 @@ export default {
       body: payload
     });
   },
+  // 管理员按成员批量双向删除：清空该成员在本会话内的全部消息。
+  purgeSenderMessages(kind, roomId, senderId) {
+    const query = new URLSearchParams({ senderId: String(Number(senderId)) });
+    return request(
+      `/v1/rooms/${encodeURIComponent(kind)}/${Number(roomId)}/messages?${query.toString()}`,
+      { method: 'DELETE' }
+    );
+  },
   markRoomRead(kind, roomId, messageId) {
     return request('/messages/read', {
       method: 'POST',
